@@ -233,16 +233,14 @@ def build_candidate_edges_gamma_d(pores_xy, H, W, gamma=5.0):
 
 
 
-def compute_edge_geometry(pores_xy, edges, max_dist, double_angle=True):
+def compute_edge_geometry(pores_xy, edges, max_dist):
     """Per-edge geometric features.
 
-    Input:  pores_xy [N,2], edges [E,2], max_dist (length normaliser), double_angle.
-    Output: [E,3] float32 = [length / max_dist, sin(·), cos(·)].
+    Input:  pores_xy [N,2], edges [E,2], max_dist (length normaliser).
+    Output: [E,3] float32 = [length / max_dist, sin θ, cos θ].
 
-    double_angle=True  -> (sin 2θ, cos 2θ): axial (orientation), invariant to θ→θ+π,
-        so direction-agnostic and to_bidirectional copies it unchanged.
-    double_angle=False -> (sin θ, cos θ): directional; to_bidirectional negates both
-        components on the reversed half (θ→θ+π flips both signs).
+    The angle is directional (sin θ, cos θ); to_bidirectional negates both
+    components on the reversed half (θ→θ+π flips both signs).
     """
     if edges.shape[0] == 0:
         return np.zeros((0, 3), dtype=np.float32)
@@ -250,19 +248,18 @@ def compute_edge_geometry(pores_xy, edges, max_dist, double_angle=True):
     lengths = np.sqrt((delta ** 2).sum(axis=1, keepdims=True)).astype(np.float32)
     lengths = lengths / max(float(max_dist), 1e-6)
     theta = np.arctan2(delta[:, 1], delta[:, 0]).astype(np.float32)
-    mult = 2.0 if double_angle else 1.0
-    sin_cos = np.stack([np.sin(mult * theta), np.cos(mult * theta)], axis=1)
+    sin_cos = np.stack([np.sin(theta), np.cos(theta)], axis=1)
     return np.concatenate([lengths, sin_cos], axis=1).astype(np.float32)
 
 
 
 
-def build_pyg_data_one_sample(img_np, pores_yx, gt_edges, gamma=5.0, k=16, normalize_xy=True,
-                              double_angle=True):
+def build_pyg_data_one_sample(img_np, pores_yx, gt_edges, gamma=5.0, k=16,
+                              use_profile_var=True):
     """Assemble the PyG graph for one image + pores + GT-edges sample.
 
     Input:  img_np [H,W], pores_yx [N,2] (y,x), gt_edges [*,2] index pairs; gamma,
-            k (sample points per edge), normalize_xy, double_angle.
+            k (sample points per edge).
     Output: PyG Data with x (node coords), edge_index, edge_geom [E,4], edge_sample_pts
             [E,k,2], y (ridge labels), img [1,H,W] normalised, pores_xy, and the scalars
             H/W/d/max_dist/k.
@@ -279,7 +276,7 @@ def build_pyg_data_one_sample(img_np, pores_yx, gt_edges, gamma=5.0, k=16, norma
     sample_pts = (src_xy[:, None, :] * betas[None, :, None] +
                   dst_xy[:, None, :] * (1 - betas)[None, :, None])
 
-    edge_geom    = compute_edge_geometry(pores_xy, edges_und, max_dist, double_angle=double_angle)
+    edge_geom    = compute_edge_geometry(pores_xy, edges_und, max_dist)
 
     # Edge intensity-profile variance: true edges follow one ridge (flat, low
     # variance); false edges cross ridges/valleys (oscillating, high variance).
@@ -292,19 +289,21 @@ def build_pyg_data_one_sample(img_np, pores_yx, gt_edges, gamma=5.0, k=16, norma
         edge_var = prof.var(axis=1, keepdims=True).astype(np.float32)  # [E, 1]
     else:
         edge_var = np.zeros((0, 1), dtype=np.float32)
+    if not use_profile_var:
+        # Ablation: keep the column but hold it at a constant, so edge_geom_dim stays
+        # 4 and the network has exactly the same parameter count as the full model.
+        # The row then measures the feature's information, not a capacity change.
+        edge_var = np.zeros_like(edge_var)
     edge_geom = np.concatenate([edge_geom, edge_var], axis=1).astype(np.float32)  # dim 3 -> 4
 
 
-    if normalize_xy:
-        # Isotropic (rigid) normalisation: divide BOTH coords by the same scalar
-        # so pixel distances/angles are preserved up to one global factor. Using
-        # W-1 for x and H-1 for y (images are 320x240) would stretch y by
-        # 319/239 ~ 1.33x, distorting the geometry that edge_geom encodes in raw
-        # pixels and that rotation aug assumes.
-        s = max(W - 1, 1)
-        xy_norm = (pores_xy / s).astype(np.float32)
-    else:
-        xy_norm = pores_xy.copy()
+    # Isotropic (rigid) normalisation: divide BOTH coords by the same scalar so
+    # pixel distances/angles are preserved up to one global factor. Using W-1
+    # for x and H-1 for y (images are 320x240) would stretch y by 319/239 ~
+    # 1.33x, distorting the geometry that edge_geom encodes in raw pixels and
+    # that rotation aug assumes.
+    s = max(W - 1, 1)
+    xy_norm = (pores_xy / s).astype(np.float32)
 
     gt_edges = np.asarray(gt_edges, dtype=np.int64)
     if gt_edges.ndim == 1:
@@ -334,15 +333,15 @@ def build_pyg_data_one_sample(img_np, pores_yx, gt_edges, gamma=5.0, k=16, norma
     )
 
 
-def to_bidirectional(data, double_angle=True):
+def to_bidirectional(data):
     """Expand each undirected candidate edge into its two directed copies.
 
-    Input:  a Data from build_pyg_data_one_sample; double_angle must match the build.
+    Input:  a Data from build_pyg_data_one_sample.
     Output: the same Data, mutated in place, with edge_index/edge_geom/edge_sample_pts/y
             doubled and is_bidirectional set (idempotent -- a second call is a no-op).
 
-    The reversed copy re-traverses the k sample points in dst->src order and, when the
-    angle is directional, negates its (sin, cos); the label is shared.
+    The reversed copy re-traverses the k sample points in dst->src order and negates
+    its (sin, cos); the label is shared.
     """
     if getattr(data, 'is_bidirectional', False):
         return data
@@ -350,16 +349,11 @@ def to_bidirectional(data, double_angle=True):
     eg  = data.edge_geom
     esp = data.edge_sample_pts
     y   = data.y
-    # double_angle=True:  edge_geom uses (sin 2θ, cos 2θ), invariant under
-    #   θ→θ+π, so the reversed edge reuses it verbatim (no negation).
-    # double_angle=False: edge_geom uses (sin θ, cos θ); reversing an edge
-    #   flips θ→θ+π, which negates BOTH sin and cos, so the reversed half
-    #   must negate columns [1:3] (length and profile_var are untouched).
-    if double_angle:
-        eg_rev = eg
-    else:
-        eg_rev = eg.clone()
-        eg_rev[:, 1:3] *= -1
+    # edge_geom uses (sin θ, cos θ); reversing an edge flips θ→θ+π, which negates
+    # BOTH sin and cos, so the reversed half negates columns [1:3] (length and
+    # profile_var are untouched).
+    eg_rev = eg.clone()
+    eg_rev[:, 1:3] *= -1
     # The k CNN-sample points are always flipped, so the reversed directed edge
     # traverses them in the opposite (dst->src) order and slot 0 is always the
     # source end, matching the reversed edge_index.
@@ -372,17 +366,16 @@ def to_bidirectional(data, double_angle=True):
     return data
 
 
-def augment_and_build(img_np, pores, edges, gamma=5, k=16, normalize_xy=True,
+def augment_and_build(img_np, pores, edges, gamma=5, k=16,
                       hflip_p=0.0, vflip_p=0.0,
                       noise_p=0.0, noise_std=1.0,
                       drop_pores_p=0.0, drop_pores_frac=0.03,
                       add_pores_p=0.0, add_pores_frac=0.03,
-                      double_angle=True):
+                      use_profile_var=True):
     """Apply geometric/topological augmentations, then build the graph.
 
     Input:  img_np [H,W], pores [N,2] (y,x), edges [E,2]; per-aug probabilities and
-            strengths (hflip, vflip, coord noise, drop_pores, add_pores); gamma, k,
-            normalize_xy, double_angle.
+            strengths (hflip, vflip, coord noise, drop_pores, add_pores); gamma, k.
     Output: a bidirectional PyG Data (build_pyg_data_one_sample + to_bidirectional).
 
     Shared by load_graph_by_id and SourceCropPoreDataset so both go through one path.
@@ -476,18 +469,18 @@ def augment_and_build(img_np, pores, edges, gamma=5, k=16, normalize_xy=True,
             edges = np.concatenate([edges[~drop_edge],
                                     np.array(new_edges, dtype=int)], axis=0)
 
-    data = build_pyg_data_one_sample(img_np, pores, edges, gamma=gamma, k=k, normalize_xy=normalize_xy,
-                                     double_angle=double_angle)
-    data = to_bidirectional(data, double_angle=double_angle)
+    data = build_pyg_data_one_sample(img_np, pores, edges, gamma=gamma, k=k,
+                                     use_profile_var=use_profile_var)
+    data = to_bidirectional(data)
     return data
 
 
-def load_graph_by_id(sample_id, gamma=5, k=16, normalize_xy=True, train_aug=None,
+def load_graph_by_id(sample_id, gamma=5, k=16, train_aug=None,
                      hflip_p=0.0, vflip_p=0.0,
                      noise_p=0.0, noise_std=1.0,
                      drop_pores_p=0.0, drop_pores_frac=0.03,
                      add_pores_p=0.0, add_pores_frac=0.03,
-                     double_angle=True):
+                     use_profile_var=True):
     """Load one fixed 320x240 crop by id and build its graph (the val/test path).
 
     Input:  sample_id; optional train_aug plus the same aug knobs as augment_and_build.
@@ -502,12 +495,12 @@ def load_graph_by_id(sample_id, gamma=5, k=16, normalize_xy=True, train_aug=None
     edges = load_edges(f"PoreGroundTruthEdge/{sample_id}.txt")
 
     data = augment_and_build(
-        img_np, pores, edges, gamma=gamma, k=k, normalize_xy=normalize_xy,
+        img_np, pores, edges, gamma=gamma, k=k,
         hflip_p=hflip_p, vflip_p=vflip_p,
         noise_p=noise_p, noise_std=noise_std,
         drop_pores_p=drop_pores_p, drop_pores_frac=drop_pores_frac,
         add_pores_p=add_pores_p, add_pores_frac=add_pores_frac,
-        double_angle=double_angle,
+        use_profile_var=use_profile_var,
     )
     data.sample_id = int(sample_id)
     return data
@@ -529,17 +522,16 @@ class SourceCropPoreDataset(torch.utils.data.Dataset):
     only the window drawn within that source is random.
     """
 
-    def __init__(self, stems, samples_per_source=9, gamma=5, k=16, normalize_xy=True,
+    def __init__(self, stems, samples_per_source=9, gamma=5, k=16,
                  train_aug=None, crop_rot_p=0.5, crop_rot_max=45.0,
                  hflip_p=0.0, vflip_p=0.0, noise_p=0.0, noise_std=1.0,
                  drop_pores_p=0.0, drop_pores_frac=0.03,
                  add_pores_p=0.0, add_pores_frac=0.03,
-                 double_angle=True, seed=0):
+                 use_profile_var=True, seed=0):
         self.stems              = list(stems)
         self.samples_per_source = samples_per_source
         self.gamma              = gamma
         self.k                  = k
-        self.normalize_xy       = normalize_xy
         self.train_aug          = train_aug
         self.crop_rot_p         = crop_rot_p
         self.crop_rot_max       = crop_rot_max
@@ -551,7 +543,7 @@ class SourceCropPoreDataset(torch.utils.data.Dataset):
         self.drop_pores_frac    = drop_pores_frac
         self.add_pores_p        = add_pores_p
         self.add_pores_frac     = add_pores_frac
-        self.double_angle       = double_angle
+        self.use_profile_var    = use_profile_var
         self.seed               = seed
         self._rng               = None
 
@@ -585,14 +577,13 @@ class SourceCropPoreDataset(torch.utils.data.Dataset):
 
         data = augment_and_build(
             crop_np, pores, edges, gamma=self.gamma, k=self.k,
-            normalize_xy=self.normalize_xy,
             hflip_p=self.hflip_p, vflip_p=self.vflip_p,
             noise_p=self.noise_p, noise_std=self.noise_std,
             drop_pores_p=self.drop_pores_p, drop_pores_frac=self.drop_pores_frac,
             add_pores_p=self.add_pores_p, add_pores_frac=self.add_pores_frac,
-            double_angle=self.double_angle,
+            use_profile_var=self.use_profile_var,
         )
-        data.sample_id = -1              # no fixed id: the crop is generated, not stored
+        data.sample_id = -1             # no fixed id: the crop is generated, not stored
         return data
 
 

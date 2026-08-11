@@ -26,16 +26,31 @@ def seed_worker(worker_id):
     random.seed(base_seed)
 
 
+def evaluate(model, loader, degree_lambda, minutia_weight, device):
+    """Run model over loader in eval mode. Returns (mean_loss, probs, labels),
+    with each graph's two directed copies averaged into one probability per
+    undirected edge (matches how the model is scored at inference)."""
+    model.eval()
+    loss_sum = 0.0
+    all_probs, all_labels = [], []
+    with torch.no_grad():
+        for batch in loader:
+            batch = batch.to(device)
+            logits = model(batch)
+            loss, _, _ = batch_total_loss(logits, batch, degree_lambda=degree_lambda,
+                                          minutia_weight=minutia_weight, device=device)
+            loss_sum += float(loss.item())
+            probs = torch.sigmoid(logits).cpu().numpy()
+            M = len(probs) // 2
+            all_probs.append((probs[:M] + probs[M:]) / 2)
+            all_labels.append(batch.y.cpu().numpy()[:M])
+    mean_loss = loss_sum / max(len(loader), 1)
+    return mean_loss, np.concatenate(all_probs), np.concatenate(all_labels)
+
+
 if __name__ == '__main__':
 
     parser = argparse.ArgumentParser()
-    parser.add_argument('--angle-mode', choices=['theta', '2theta'], default='theta',
-                       help='theta = sin/cos(theta), negated on edge reversal, CNN samples '
-                            'always flipped so angle and profile agree on traversal direction '
-                            '(default: beats 2theta on val F1 and val/test loss with no overlap '
-                            'across seeds); '
-                            '2theta = sin/cos(2*theta), copied on edge reversal, samples still '
-                            'flipped (former default)')
     parser.add_argument('--crop-rot-max', type=float, default=45.0,
                        help='max |tilt| in degrees for the online source crop. A 320x240 window '
                             'fits inside a 640x480 source at ANY angle (its 400px diagonal < 480), '
@@ -53,18 +68,53 @@ if __name__ == '__main__':
                             'cadence, and shifts what ReduceLROnPlateau patience=5 means in '
                             'samples. Prefer --epochs for more training unless val overhead is '
                             'the bottleneck.')
-    parser.add_argument('--epochs', type=int, default=200,
+    parser.add_argument('--epochs', type=int, default=150,
                        help='training epochs (default 200). Was 150, but every theta run at 150 '
                             'peaked at epoch 137-149 with val F1 still climbing, i.e. undertrained. '
                             'Runs in runs/*_seed*.pt with 150 entries in val_f1_history predate '
                             'this change.')
+    parser.add_argument('--pretrained', action='store_true',
+                       help='initialize the resnet18 backbone from ImageNet weights instead of '
+                            'from scratch (conv1 is adapted to 1-channel input by averaging its '
+                            'RGB filters). Off by default since it was never wired up before.')
+    parser.add_argument('--feature-stride', type=int, choices=[4, 8], default=8,
+                       help='backbone output stride: 8 = truncate after layer2 (128ch, 30x40 '
+                            'feature map on a 320x240 image, the long-standing default); 4 = '
+                            'truncate after layer1 (64ch, 60x80), i.e. half the spatial '
+                            'compression, to test whether coarse stride-8 sampling along short '
+                            'candidate edges is limiting dense-fingerprint performance.')
+    # ── Ablation knobs ────────────────────────────────────────────────────────
+    # Each of these was a hardcoded constant until the ablation table needed it.
+    # Their defaults MUST reproduce the headline config, or an ablation row and
+    # the "full model" row it is subtracted from stop being comparable.
+    parser.add_argument('--gamma', type=float, default=5,
+                       help='candidate radius in units of mean pore spacing d = sqrt(H*W/N). '
+                            'Every checkpoint in runs/ was trained at 5; keep it there unless '
+                            'you are deliberately sweeping the candidate set.')
+    parser.add_argument('--degree-lambda', type=float, default=1e-2,
+                       help='weight on the node-degree cardinality prior. 0 disables it '
+                            '(the "- degree prior" ablation).')
+    parser.add_argument('--no-pore-aug', action='store_true',
+                       help='disable the topology-aware pore augmentation (drop_pores with '
+                            'bridging, and add_pores by edge splitting). Geometric and '
+                            'photometric augmentation are untouched, so this isolates the '
+                            'topological part alone.')
+    parser.add_argument('--no-profile-var', action='store_true',
+                       help='zero the profile_var column of edge_geom instead of dropping it, '
+                            'so edge_geom_dim stays 4 and the model is parameter-identical -- '
+                            'the row then isolates the feature, not the capacity. Applied to '
+                            'train, val AND test: an ablated feature must be absent everywhere '
+                            'or the model is evaluated on an input distribution it never saw.')
     parser.add_argument('--seed', type=int, default=0)
+    # Must stay None: the name is built below from the flags actually passed, and
+    # `args.save_path or <computed>` only reaches that fallback when this is falsy.
+    # A literal default here (it used to be the template string itself) is truthy,
+    # so every run in a sweep wrote to one file and overwrote the previous one.
     parser.add_argument('--save-path', type=str, default=None,
-                       help='defaults to runs/{angle-mode}_sourcecrop_seed{seed}.pt, so sweep '
-                            'runs never overwrite each other.')
+                       help='defaults to runs/theta_sourcecrop[_pretrained][_stride4]_'
+                            'seed{seed}.pt, so sweep runs never overwrite each other.')
     args = parser.parse_args()
 
-    double_angle = args.angle_mode == '2theta'
     set_seed(args.seed)
 
     # ── Hyperparameters ───────────────────────────────────────────────────────
@@ -78,21 +128,33 @@ if __name__ == '__main__':
     weight_decay      = 1e-5
     batch_size        = 5
     dropout           = 0.15
-    save_path         = args.save_path or f'runs/{args.angle_mode}_sourcecrop_seed{args.seed}.pt'
+    name_suffix       = (('_pretrained' if args.pretrained else '') +
+                         ('_stride4' if args.feature_stride == 4 else '') +
+                         # Ablation tags: only appended when the knob is off its
+                         # headline value, so the full-model filenames are unchanged
+                         # and the existing runs/ checkpoints stay addressable.
+                         ('_noporeaug' if args.no_pore_aug else '') +
+                         ('_noprofvar' if args.no_profile_var else '') +
+                         ('_nodegprior' if args.degree_lambda == 0 else '') +
+                         ('_norot' if args.crop_rot_p == 0 else '') +
+                         (f'_gamma{args.gamma:g}' if args.gamma != 5 else ''))
+    save_path         = (args.save_path or
+                        f'runs/theta_sourcecrop{name_suffix}_seed{args.seed}.pt')
     if os.path.dirname(save_path):
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
-    gamma             = 5
-    k                 = 16
-    normalize_xy      = True
-    degree_lambda     = 1e-2
+    gamma             = args.gamma
+    k                 = 24
+    degree_lambda     = args.degree_lambda
     minutia_weight    = 1.0
     backbone_channels = 32
+    use_profile_var   = not args.no_profile_var
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}" +
           (f" ({torch.cuda.get_device_name(0)})" if device == 'cuda' else ""))
-    print(f"angle_mode={args.angle_mode}  seed={args.seed}  save_path={save_path}")
+    print(f"seed={args.seed}  pretrained={args.pretrained}  "
+          f"feature_stride={args.feature_stride}  save_path={save_path}")
 
     # ── Augmentation ──────────────────────────────────────────────────────────
     train_aug       = make_train_aug()
@@ -100,9 +162,9 @@ if __name__ == '__main__':
     vflip_p         = 0.5
     noise_p         = 0.5
     noise_std       = 1.0
-    drop_pores_p    = 0.5
+    drop_pores_p    = 0.0 if args.no_pore_aug else 0.5
     drop_pores_frac = 0.05
-    add_pores_p     = 0.5
+    add_pores_p     = 0.0 if args.no_pore_aug else 0.5
     add_pores_frac  = 0.05
 
     # ── Data loaders ──────────────────────────────────────────────────────────
@@ -112,13 +174,14 @@ if __name__ == '__main__':
     train_stems = load_source_stems(split='train')
     train_dataset = SourceCropPoreDataset(
         train_stems, samples_per_source=args.samples_per_source,
-        gamma=gamma, k=k, normalize_xy=normalize_xy,
+        gamma=gamma, k=k,
         train_aug=train_aug, crop_rot_p=args.crop_rot_p, crop_rot_max=args.crop_rot_max,
         hflip_p=hflip_p, vflip_p=vflip_p,
         noise_p=noise_p, noise_std=noise_std,
         drop_pores_p=drop_pores_p, drop_pores_frac=drop_pores_frac,
         add_pores_p=add_pores_p, add_pores_frac=add_pores_frac,
-        double_angle=double_angle, seed=args.seed,
+        use_profile_var=use_profile_var,
+        seed=args.seed,
     )
     print(f"Train sources: {len(train_stems)} (online crops, "
           f"tilt +/-{args.crop_rot_max:g} deg @ p={args.crop_rot_p:g})")
@@ -132,19 +195,23 @@ if __name__ == '__main__':
         worker_init_fn=seed_worker, generator=loader_gen,
     )
 
-    val_graphs  = [load_graph_by_id(i, gamma=gamma, k=k, double_angle=double_angle)
+    # use_profile_var must match the train loader: a feature ablated in training but
+    # present at eval (or vice versa) evaluates the model off its own input distribution.
+    val_graphs  = [load_graph_by_id(i, gamma=gamma, k=k, use_profile_var=use_profile_var)
                   for i in val_ids]
-    test_graphs = [load_graph_by_id(i, gamma=gamma, k=k, double_angle=double_angle)
+    test_graphs = [load_graph_by_id(i, gamma=gamma, k=k, use_profile_var=use_profile_var)
                   for i in test_ids]
     eval_kwargs = {'num_workers': 0, 'pin_memory': (device == 'cuda')}
     val_loader  = DataLoader(val_graphs,  batch_size=1, shuffle=False, **eval_kwargs)  # bs=1: clean per-graph F1
     test_loader = DataLoader(test_graphs, batch_size=1, shuffle=False, **eval_kwargs)  # bs=1: clean per-graph F1
 
     # ── Model ─────────────────────────────────────────────────────────────────
-    edge_geom_dim = 4   # [len, sin(·), cos(·), profile_var] — angle arg per angle_mode above
+    edge_geom_dim = 4   # [len, sin θ, cos θ, profile_var]
     model = RidgeGraphNet(backbone_channels=backbone_channels, k=k,
                           hidden=128, dropout=dropout,
-                          edge_geom_dim=edge_geom_dim).to(device)
+                          edge_geom_dim=edge_geom_dim,
+                          pretrained=args.pretrained,
+                          feature_stride=args.feature_stride).to(device)
 
     opt       = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -176,22 +243,9 @@ if __name__ == '__main__':
             train_loss_sum += float(loss.item())
         mean_train_loss = train_loss_sum / max(len(train_loader), 1)
 
-        model.eval()
-        val_loss_sum = 0.0
-        val_probs, val_labels = [], []
-        with torch.no_grad():
-            for batch in val_loader:                       
-                batch = batch.to(device)
-                logits = model(batch)
-                loss, _, _ = batch_total_loss(logits, batch, degree_lambda=degree_lambda,
-                                              minutia_weight=minutia_weight, device=device)
-                val_loss_sum += float(loss.item())
-                probs = torch.sigmoid(logits).cpu().numpy()
-                M = len(probs) // 2
-                val_probs.append((probs[:M] + probs[M:]) / 2)
-                val_labels.append(batch.y.cpu().numpy()[:M])
-        mean_val_loss = val_loss_sum / max(len(val_loader), 1)
-        val_f1, val_thr = best_f1_sweep(np.concatenate(val_probs), np.concatenate(val_labels))
+        mean_val_loss, val_probs, val_labels = evaluate(
+            model, val_loader, degree_lambda, minutia_weight, device)
+        val_f1, val_thr = best_f1_sweep(val_probs, val_labels)
 
         train_loss_history.append(mean_train_loss)
         val_loss_history.append(mean_val_loss)
@@ -214,32 +268,20 @@ if __name__ == '__main__':
 
     # ── Test evaluation ───────────────────────────────────────────────────────
     model.load_state_dict(best_state)
-    model.eval()
-    test_loss_sum = 0.0
-    test_probs, test_labels = [], []
-    with torch.no_grad():
-        for batch in test_loader:
-            batch = batch.to(device)
-            logits = model(batch)
-            loss, _, _ = batch_total_loss(logits, batch, degree_lambda=degree_lambda,
-                                          minutia_weight=minutia_weight, device=device)
-            test_loss_sum += float(loss.item())
-            probs = torch.sigmoid(logits).cpu().numpy()
-            M = len(probs) // 2
-            test_probs.append((probs[:M] + probs[M:]) / 2)
-            test_labels.append(batch.y.cpu().numpy()[:M])
-    mean_test_loss = test_loss_sum / max(len(test_loader), 1)
+    mean_test_loss, test_probs, test_labels = evaluate(
+        model, test_loader, degree_lambda, minutia_weight, device)
     # Scored at best_thr (chosen on val), not a test-fitted threshold, so this is
     # an honest operating point. DR/FDR match the paper's terminology: DR = recall,
     # FDR = 1 - precision.
     test_precision, test_recall, test_f1 = prf_at_threshold(
-        np.concatenate(test_probs), np.concatenate(test_labels), best_thr)
+        test_probs, test_labels, best_thr)
     test_dr, test_fdr = test_recall, 1.0 - test_precision
 
     torch.save({
         'state_dict':         best_state,
-        'backbone':           'resnet18_half_layer2',
-        'angle_mode':         args.angle_mode,
+        'backbone':           'resnet18_half_layer2' if args.feature_stride == 8 else 'resnet18_half_layer2_dilated',
+        'pretrained':         args.pretrained,
+        'feature_stride':     args.feature_stride,
         'crop_mode':          'source',
         'crop_rot_max':       args.crop_rot_max,
         'crop_rot_p':         args.crop_rot_p,
@@ -260,6 +302,9 @@ if __name__ == '__main__':
         'gamma':              gamma,
         'degree_lambda':      degree_lambda,
         'minutia_weight':     minutia_weight,
+        'drop_pores_p':       drop_pores_p,
+        'add_pores_p':        add_pores_p,
+        'use_profile_var':    use_profile_var,
         'best_epoch':         best_epoch,
         'best_val_loss':      best_val_loss,
         'best_val_f1':        best_val_f1,

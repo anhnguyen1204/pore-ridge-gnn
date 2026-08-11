@@ -11,8 +11,9 @@ of pores are connected by a ridge. Framed as **binary edge classification on a g
 - **`PoreGroundTruthSampleimage/`, `PoreGroundTruthMarked/`, `PoreGroundTruthEdge/`** —
   the 320×240 image/pore/edge dataset, val+test ids only (see Data below).
 - **`fingerprint_tracing/`** — the 640×480 source images used for online train-time cropping.
-- **`runs/`** — training checkpoints + logs (`{angle_mode}_sourcecrop_seed{n}.pt` /
-  `.log`; older `{angle_mode}_seed{n}.pt` predate online cropping — see gotchas).
+- **`runs/`** — training checkpoints + logs (`theta_sourcecrop[_pretrained][_stride4]_seed{n}.pt`
+  / `.log`; older `theta_seed{n}.pt` predate online cropping, and legacy `2theta*_seed{n}.pt`
+  predate the angle-mode removal — see gotchas).
 - **`fingerprint_tracing_split.json`**, **`global_threshold.json`** — see Data /
   gotchas below.
 - Repo is **not** a git repository.
@@ -59,7 +60,8 @@ the relative data paths above resolve.
   - `to_bidirectional` — duplicates each undirected edge into both directions; reversed
     edges negate `[sin, cos]` and traverse the `k` CNN sample points in reverse, so the
     angle and the profile agree on direction. Eval averages the two directions' probs.
-    Both behaviours are switched by `src/train1.py --angle-mode` (see gotchas below).
+    The edge angle is always the directional `(sin θ, cos θ)` encoding (see gotchas: the
+    axial `2theta` alternative was removed).
   - **Augmentations** (train only, each with its own probability): hflip, vflip, coord
     noise, `drop_pores` (removes low-degree pores, **bridges** degree-2 gaps as positive
     edges), `add_pores` (splits a true edge by inserting a midpoint pore). Photometric aug
@@ -77,12 +79,20 @@ the relative data paths above resolve.
     update) + `SimpleEdgeUpdate` (MLP edge update, both residual) → per-edge logit. Node
     features = bilinear-sampled CNN feature at the pore + normalized coords; edge
     features = `k` bilinear CNN samples along the edge + `edge_geom`.
-- **`src/losses.py`** — `degree_loss` (node-degree cardinality prior, penalizes
-  over-prediction 2×), `batch_total_loss` (`pos_weight` BCE main term + `degree_lambda` *
-  degree term), and the `best_f1_sweep` metric.
+- **`src/losses.py`** — `degree_loss` (node-degree cardinality prior; squared error
+  between predicted and GT node degree, where predicted degree = sum of a node's
+  outgoing directed-edge probs on the bidirectional graph). It has an `over_weight`
+  param to penalize over-prediction harder, **but `batch_total_loss` calls it with the
+  default `over_weight=1.0`, so as actually trained the degree term is symmetric** — the
+  asymmetric 2× branch is implemented but never enabled. `batch_total_loss` = main term
+  + `degree_lambda` * degree term. The main term is a `pos_weight` BCE (`pos_weight =
+  neg/pos`, ~35× imbalance) that *also* supports a `minutia_weight` up-weighting edges
+  incident to a GT degree≥3 node — **but `train1.py` sets `minutia_weight=1.0`, so all
+  runs use plain `pos_weight` BCE with the minutia weighting off** (`batch_total_loss`'s
+  own default is 3.0; don't assume it from the signature). Plus the `best_f1_sweep` metric.
 - **`src/train1.py`** — training entry point. Run with `python src/train1.py` (from the
   repo root). Saves best-val-F1 checkpoint (dict with state_dict + metadata + loss/F1
-  history) to `runs/{angle_mode}_sourcecrop_seed{seed}.pt` by default.
+  history) to `runs/theta_sourcecrop[_pretrained][_stride4]_seed{seed}.pt` by default.
 - **`src/model_loader.py`** — `load_checkpoint(path)` → `(model, meta)`, reconstructs the
   model from checkpoint metadata.
 - **`visualization/`** — `visualize_results.ipynb`, `visualize_aug.ipynb`,
@@ -121,25 +131,24 @@ the relative data paths above resolve.
   convention) if a checkpoint doesn't record it — harmless for every checkpoint in `runs/`
   (all saved with `edge_geom_dim` explicitly), but check the checkpoint metadata before
   assuming 3 vs 4 for anything else.
-- **`--angle-mode` (default `theta`)**: how `edge_geom` encodes edge direction. The `k`
-  CNN sample points are always flipped on the reversed half of `to_bidirectional` (slot 0
-  is always the source end), regardless of angle mode.
-  - `theta` — `(sin θ, cos θ)`, negated on reversal. **Use this.**
-  - `2theta` — `(sin 2θ, cos 2θ)`, axial, copied verbatim on reversal (the old default).
-  Measured over 3 theta seeds vs 3 axial runs (`runs/{mode}_seed{n}.{log,pt}`): theta's
-  *worst* run beats every axial run on val F1, val loss AND test loss, with no overlap on
-  any of the three (theta test loss 0.0205–0.0228 vs axial 0.0265–0.0283; theta val F1
-  0.9873–0.9885 vs axial 0.9846–0.9862). Likely because `TransformerConv` message passing
-  is itself directional. 3 seeds per arm with clean separation — solid, though the arms
-  differ only by seed, not by data order.
-  These sweep runs (`runs/{theta,2theta}_seed*.pt`) predate online cropping, so they were
-  trained on the old fixed-crop path; only the angle-mode comparison across them is still
-  valid, not their absolute numbers vs newer `*_sourcecrop_*` runs.
-  A third mode, `2theta_noflip` (axial angle *and* unflipped samples, making the two
-  directed copies identical), was tried and removed — it scored with `2theta`, not
-  `theta`, showing the axial encoding itself (not the profile ordering) was the cost. Its
-  sweep checkpoint (`runs/2theta_noflip_seed0.pt`) predates this removal and is no longer
-  reproducible via `load_graph_by_id`/`to_bidirectional`, which now always flip samples.
+- **Edge angle encoding is fixed to directional `theta`** — `edge_geom` uses `(sin θ,
+  cos θ)`, negated on the reversed half of `to_bidirectional`; the `k` CNN sample points
+  are always flipped there too (slot 0 is always the source end). There is no longer an
+  angle-mode switch: the old `--angle-mode` flag and the `double_angle` parameter that
+  threaded through `helper.py` were **removed** — `theta` was the only kept behaviour.
+  - Why θ (kept, for the record): measured over 3 theta seeds vs 3 axial (`2theta`,
+    `(sin 2θ, cos 2θ)` copied verbatim on reversal) runs, theta's *worst* run beat every
+    axial run on val F1, val loss AND test loss with no overlap (theta test loss
+    0.0205–0.0228 vs axial 0.0265–0.0283; val F1 0.9873–0.9885 vs 0.9846–0.9862), likely
+    because `TransformerConv` message passing is itself directional. A third variant,
+    `2theta_noflip` (axial angle *and* unflipped samples), scored with `2theta`, showing
+    the axial encoding itself was the cost.
+  - ⚠️ **Legacy checkpoints** `runs/2theta_seed*.pt` and `runs/2theta_noflip_seed0.pt`
+    predate this removal; they were trained under the axial encoding and are **no longer
+    reproducible** by the current θ-only `load_graph_by_id`/`to_bidirectional`. They also
+    predate online cropping (old fixed-crop path). Kept only as historical sweep artifacts
+    — do not evaluate them against the current data path. `model_loader` no longer records
+    or applies `angle_mode`.
 - **Training always crops online from the 640×480 sources** (`SourceCropPoreDataset`) —
   cuts a fresh 320×240 window on every `__getitem__`, tilted by a random angle, instead of
   reusing fixed grid crops. The old fixed-crop training path (a preprocessing script that
@@ -182,7 +191,7 @@ the relative data paths above resolve.
     per-source balance as the old fixed grid, so epoch count and the LR schedule stay
     comparable. Index→source is deterministic; only the window is random.
 - **Checkpoints**: no single "current" checkpoint file — `runs/` holds one per
-  angle-mode/crop/seed sweep (see filenames above). `global_threshold.json` holds a saved
+  crop/stride/seed sweep (see filenames above), plus legacy `2theta*` artifacts. `global_threshold.json` holds a saved
   operating threshold (best_thr 0.964, val_f1 0.9885) from an earlier sweep; re-derive
   before trusting it against a new checkpoint.
 

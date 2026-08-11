@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import TransformerConv
-from torchvision.models import resnet18
+from torchvision.models import resnet18, ResNet18_Weights
 
 
 def bilinear_sample_fm_differentiable(fm, xs_norm, ys_norm):
@@ -13,10 +13,40 @@ def bilinear_sample_fm_differentiable(fm, xs_norm, ys_norm):
     return sampled.squeeze(0).squeeze(1).permute(1, 0)
 
 
+def _dilate_layer2(layer2):
+    """Convert layer2's stride-2 downsampling BasicBlock into a dilation-2
+    pass-through, in place, so the stage keeps layer1's spatial resolution
+    instead of halving it again -- both BasicBlocks still run, same depth,
+    same param count, just no longer shrinking the map.
+
+    torchvision's built-in replace_stride_with_dilation only works for
+    Bottleneck (resnet50+): BasicBlock.conv1 hard-codes dilation=1 and its
+    constructor raises NotImplementedError for dilation>1, so this patches
+    the already-built conv modules' stride/dilation/padding directly instead.
+    That's safe because none of those three affect a Conv2d's weight shape --
+    a pretrained block's existing weights stay valid unmodified.
+
+    Standard "replace stride with dilation" semantics: the first block loses
+    its stride (dilation stays 1), and the *subsequent* block absorbs the
+    receptive-field compensation via dilation=2 -- not the block whose stride
+    was removed.
+    """
+    first, second = layer2[0], layer2[1]
+    first.conv1.stride = (1, 1)
+    if first.downsample is not None:
+        first.downsample[0].stride = (1, 1)
+    second.conv1.dilation = (2, 2)
+    second.conv1.padding = (2, 2)
+
+
 class FingerprintBackbone(nn.Module):
-    def __init__(self, out_channels=64, pretrained=False):
+    def __init__(self, out_channels=64, pretrained=False, feature_stride=8):
         super().__init__()
-        base = resnet18(weights=None)
+        assert feature_stride in (4, 8), "feature_stride must be 4 (layer2 dilated) or 8 (layer2 strided, default)"
+        weights = ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
+        base = resnet18(weights=weights)
+        if feature_stride == 4:
+            _dilate_layer2(base.layer2)
         old_conv = base.conv1
         base.conv1 = nn.Conv2d(
             1, old_conv.out_channels,
@@ -26,6 +56,8 @@ class FingerprintBackbone(nn.Module):
             bias=False,
         )
         with torch.no_grad():
+            # Averaging the (pretrained, when enabled) RGB filters into one
+            # grayscale channel is the standard adaptation for 1-channel input.
             base.conv1.weight.copy_(old_conv.weight.mean(dim=1, keepdim=True))
         self.features = nn.Sequential(
             base.conv1, base.bn1, base.relu, base.maxpool,
@@ -60,13 +92,13 @@ class SimpleEdgeUpdate(nn.Module):
 
 
 class RidgeGraphNet(nn.Module):
-    def __init__(self, backbone_channels=32, k=16, hidden=128, heads=4, dropout=0, edge_geom_dim=3):
+    def __init__(self, backbone_channels=32, k=16, hidden=128, heads=4, dropout=0, edge_geom_dim=3,
+                 pretrained=False, feature_stride=8):
         super().__init__()
-        self.backbone = FingerprintBackbone(out_channels=backbone_channels)
-        self.C = backbone_channels
-        self.k = k
+        self.backbone = FingerprintBackbone(out_channels=backbone_channels, pretrained=pretrained,
+                                            feature_stride=feature_stride)
 
-        # Node: backbone CNN feature + normalized coordinates 
+        # Node: backbone CNN feature + normalized coordinates
         node_in = backbone_channels + 2
         edge_in = k * backbone_channels + edge_geom_dim
 
