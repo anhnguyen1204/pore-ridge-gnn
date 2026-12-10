@@ -1,0 +1,722 @@
+% CIS 6930 Generative AI -- course project report.
+% Two-column CVPR-family style (the WACV/ICCV author kit, camera-ready mode).
+% Build:  cd report && latexmk -pdf main.tex      (output renamed to Nguyen_report.pdf)
+%
+% Every number in this file is printed by a script in ../scripts/ -- the comment next
+% to each table names the script. Re-run the script rather than editing numbers here.
+
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[pagenumbers]{wacv}
+
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{tabularx}
+\usepackage[pagebackref,breaklinks,colorlinks,allcolors=blue!60!black]{hyperref}
+
+\def\confName{CIS 6930}
+\def\confYear{2026}
+\newcommand{\dbar}{\bar{d}}
+
+\title{Pore-Based Fingerprint Ridge Reconstruction\\with a Graph Neural Network over Learned Edge Features}
+
+\author{Anh Quang Nguyen\\
+University of South Florida\\
+CIS 6930 Generative AI, Fall 2026 --- Graduate (6930)\\
+{\small Code: \url{https://github.com/anhnguyen1204/pore-ridge-gnn}}
+}
+
+\begin{document}
+\maketitle
+
+% ============================================================================
+\begin{abstract}
+Ridge reconstruction from sweat pores recovers which pairs of pores in a
+high-resolution fingerprint lie on the same ridge, a structure that matching
+and minutiae extraction both build on. The established approach selects a
+spanning tree over the pores, weighting each candidate connection by a single
+pixel intensity; the tree constraint forbids bifurcations by construction. We
+instead classify every nearby pore pair independently: a truncated ResNet-18
+produces a feature map that is bilinearly sampled along each candidate edge,
+and a graph neural network with alternating node (TransformerConv) and edge
+(MLP) updates scores each edge. Trained only on $24$ PolyU-HRF DB~II source
+fingerprints and tested on the $30$ images of DBI-A, a different acquisition
+session, the model recovers $98.49 \pm 0.14\%$ of ground-truth ridge
+connections at a $2.17 \pm 0.25\%$ false discovery rate ($F_1$ $98.16 \pm
+0.20$, two seeds), against the $94.1\%$ / $3.9\%$ published for the
+spanning-tree method under a different protocol. The remaining errors are
+concentrated at bifurcations: edges touching a degree-$\ge 3$ pore are $6.8\%$
+of the ground truth but $63.5\%$ of the misses. Of six single-seed ablations,
+only halving the feature-map resolution produces a change larger than the
+seed-to-seed spread we measured.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction and Research Question}
+\label{sec:intro}
+
+Automatic fingerprint identification combines Level~1 features (ridge flow),
+Level~2 features (minutiae, ridge skeletons) and, at high resolution, Level~3
+features such as sweat pores~\cite{ridge-used-for-minutiae, mauricio-dpf}. The
+ridge skeleton supports matching~\cite{ridge-used-for-matching}, minutiae
+extraction~\cite{ridge-used-for-minutiae} and
+compression~\cite{ridge-used-for-img-compression}. Pores lie along ridges at
+roughly regular intervals, so a ridge can be reconstructed by \emph{connecting
+the dots}: given the pores, decide which pairs are adjacent on the same ridge.
+The result is a graph whose vertices are pores and whose edges are ridge
+segments (Figure~\ref{fig:overview}).
+
+Pamplona~Segundo and de~Paula~Lemes~\cite{mauricio-mst} posed this as a
+minimum spanning tree (MST) problem solved with a modified
+Kruskal~\cite{mst-kruskal}. Two properties of that formulation limit it. The
+selected edges must form a tree, which, as the authors note, cannot represent
+bifurcations; and each candidate edge is weighted by one pixel intensity at its
+midpoint rather than by what the image shows along its full length. Both are
+choices of the formulation, not of the data, which raises the question this
+project answers:
+
+\smallskip
+\noindent\fbox{\parbox{0.96\linewidth}{\emph{This project asks whether
+classifying each nearby pore pair independently, from learned CNN features
+sampled along the whole edge and refined by a graph neural network, recovers
+ridge connectivity more accurately than a spanning tree over single-pixel edge
+weights, when the model is trained on one PolyU-HRF subset and tested on
+another.}}}
+\smallskip
+
+The hypothesis is falsified if our detection rate (DR) does not exceed the
+$94.1\%$ reported for the MST on DBI-A, or does so only at a false discovery
+rate (FDR) above its $3.9\%$. Our contributions are:
+\begin{itemize}\setlength\itemsep{0pt}
+\item an edge-classification formulation of pore-based ridge reconstruction,
+with a CNN feature map sampled differentiably along each candidate edge and a
+GNN that alternates node and edge updates (Sec.~\ref{sec:method});
+\item a training pipeline for a dataset of only $24$ annotated fingerprints:
+online tilted cropping from full-size sources and a topology-aware pore
+augmentation that keeps edge labels consistent when pores are dropped or added
+(Sec.~\ref{sec:augmentation});
+\item a cross-session evaluation with six ablations and five hyperparameter
+sweeps, read against measured seed-to-seed variation, and an error analysis
+by node degree that locates the remaining headroom at bifurcations
+(Secs.~\ref{sec:results}--\ref{sec:limitations}).
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}{0.32\linewidth}
+    \includegraphics[width=\linewidth]{figures/overview_a}
+    \caption{Input}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.32\linewidth}
+    \includegraphics[width=\linewidth]{figures/overview_b}
+    \caption{Pores $P$}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.32\linewidth}
+    \includegraphics[width=\linewidth]{figures/overview_c}
+    \caption{Predicted $\hat{E}$}
+  \end{subfigure}
+  \caption{The task on a DBI-A test image: given the image and its pores,
+  predict which pore pairs are joined by a ridge.}
+  \label{fig:overview}
+\end{figure}
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Ridge reconstruction.} Classical methods extract ridges from pixels:
+by tracing ridge lines through the gray-level image~\cite{ridge-reconstr-line-tracing},
+by detecting ridge points directly in gray scale~\cite{ridge-point-detection-gray-scale},
+or by enhancing the image (\eg with STFT analysis~\cite{stft}) and then
+binarizing and thinning it. These operate on intensity and do not use pores. A
+different line, Feng and Jain~\cite{feng-jain-phase}, reconstructs a
+fingerprint \emph{image} from a minutiae template via its phase; it shares the
+word ``reconstruction'' but solves the inverse problem, from features to
+pixels. The closest work is the pore-based MST of Pamplona~Segundo and
+de~Paula~Lemes~\cite{mauricio-mst}, which we take as our baseline. It shares our
+candidate-generation rule (pores within a multiple of the mean spacing) and our
+evaluation dataset; it differs in the decision rule (a global tree versus
+independent edge decisions) and in the edge evidence (one midpoint pixel versus
+$k$ learned feature vectors along the edge).
+
+\textbf{Pores as Level~3 features.} Pores complement minutiae when images are
+partial or distorted~\cite{ridge-used-for-minutiae, mauricio-dpf}. Their use
+depends on detecting them, by hand-crafted filtering~\cite{mauricio-dpf}, by
+fully convolutional networks~\cite{db1-annotation}, or with domain adaptation
+across sensors~\cite{iiti-pore-detection}. We work downstream of detection:
+like the MST evaluation, we build graphs on annotated pore locations from
+PolyU-HRF~\cite{polyu-hrf, db1-annotation, db2-annotation}, which isolates
+connectivity from detection error. Our pore augmentation
+(Sec.~\ref{sec:augmentation}) is motivated by detectors' misses and false
+alarms, but we do not evaluate on detected pores.
+
+\textbf{Graph neural networks on image-derived graphs.} GNNs propagate
+information over a graph by message passing~\cite{gnn}. Attention-based
+variants adapt Transformer attention~\cite{attentionneed} to graphs, either by
+learning new graph structure~\cite{graph-transformers} or, as in
+TransformerConv~\cite{transformer-conv}, by attending over a node's neighbors
+with edge features entering the attention keys and values. We use
+TransformerConv because our edges carry rich features (the sampled image
+evidence) that should influence which neighbors a pore attends to. RoadTagger~\cite{roadtagger}
+is the closest structural analogue: it combines a CNN over imagery with a GNN
+over a road graph so that predictions at one location can use evidence from
+connected ones. Our setting differs in that the graph itself (which edges
+exist) is the prediction target, so we score edges rather than nodes.
+
+% ============================================================================
+\section{Method}
+\label{sec:method}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.98\linewidth]{figures/architecture}
+  \caption{\textbf{Pipeline.} A truncated ResNet-18 encodes the image into a
+  feature map $F$. Each pore becomes a node, each pore pair within
+  $\gamma\dbar$ a candidate edge (Eq.~\ref{eq:candidates}). $F$ is bilinearly
+  sampled at every pore (node features) and at $k$ points along every candidate
+  (edge features, Sec.~\ref{sec:representations}). Four rounds alternate a
+  TransformerConv node update (Eqs.~\ref{eq:attn}--\ref{eq:noderesidual}) and
+  an MLP edge update (Eqs.~\ref{eq:edgehidden}--\ref{eq:edgeupdate}); a linear
+  head scores each directed edge (Eq.~\ref{eq:logit}), the two directions are
+  averaged, and edges above a validation-selected threshold $\tau$ are kept.}
+  \label{fig:pipeline}
+\end{figure*}
+
+\subsection{Problem Formulation}
+\label{sec:problem}
+
+An image $I \in \mathbb{R}^{H \times W}$ comes with pore locations
+$P = \{p_i\}_{i=1}^{N}$, $p_i = (x_i, y_i)$ in pixels. The ground truth is a
+set of undirected edges $E^\star \subseteq \{(i,j) : i < j\}$, where
+$(i,j) \in E^\star$ means $p_i$ and $p_j$ are directly connected by a ridge.
+Instead of searching over graphs on $P$, we fix a candidate set
+$E \supseteq E^\star$ and classify each candidate independently; the
+reconstruction $\hat{E} \subseteq E$ is the set of candidates classified
+positive. No degree or acyclicity constraint is imposed, so a pore may have
+any number of ridge connections.
+
+\subsection{Candidate Graph}
+\label{sec:candidates}
+
+Following~\cite{mauricio-mst}, we connect only nearby pores:
+\begin{equation}
+E = \{\, (i,j) : \lVert p_i - p_j \rVert \le \gamma \dbar \,\},
+\qquad \dbar = \sqrt{HW/N},
+\label{eq:candidates}
+\end{equation}
+where $\dbar$ estimates the mean pore spacing, so the radius adapts to each
+image's pore density. $\gamma$ trades the recall ceiling (an edge outside $E$
+can never be recovered) against class imbalance; we use $\gamma = 5$
+(Sec.~\ref{sec:gamma}).
+
+\subsection{Image Features}
+\label{sec:features}
+
+A ResNet-18~\cite{resnet} truncated after its second stage encodes $I$. Its
+first convolution is replaced by a single-channel one, initialized by averaging
+the ImageNet RGB filters. We dilate the second stage instead of striding it, so
+the feature map keeps stride~$4$ ($80 \times 60$ cells for a $320 \times 240$
+image, $128$ channels); a $1 \times 1$ convolution then projects it to $C = 32$
+channels, giving $F$. Features at any real-valued location are read from $F$ by
+bilinear interpolation. Because this lookup is differentiable, the
+edge-classification loss trains the backbone jointly with the GNN.
+
+\subsection{Node and Edge Representations}
+\label{sec:representations}
+
+\textbf{Nodes.} Pore $i$ is represented by $F$ sampled at $p_i$, concatenated
+with $p_i / (W-1)$. Both coordinates are divided by the \emph{same} scalar so
+the coordinate feature stays isotropic, consistent with the pixel-space
+geometry below and with rotation augmentation. A linear layer maps this
+$(C{+}2)$-vector to the hidden size $d_h = 128$, giving $h_i$.
+
+\textbf{Edges.} Edge $(i,j)$ is represented by $F$ sampled at $k = 24$ equally
+spaced points on the segment from $p_i$ to $p_j$, concatenated in order, plus
+a geometric descriptor $(\ell_{ij}/\gamma\dbar,\ \sin\theta_{ij},\ \cos\theta_{ij},\ s^2_{ij})$:
+normalized length, direction, and the variance $s^2_{ij}$ of the normalized
+image intensity at the $k$ points. A true edge follows one ridge, so its
+intensity profile is flat; a false one crosses valleys. A linear layer maps
+the $(kC{+}4)$-vector to $d_h$, giving $e_{ij}$.
+
+\textbf{Directionality.} Message passing is directional, so each candidate is
+stored as two directed copies. The reversed copy lists its $k$ samples in
+reverse order, so the first sample is always at the source, and negates
+$(\sin\theta, \cos\theta)$; length, $s^2$ and label are shared. At inference,
+the two copies' probabilities are averaged into one score per undirected edge.
+
+\subsection{Graph Network}
+\label{sec:gnn}
+
+Four rounds alternate a node update and an edge update, both residual. The
+node update is TransformerConv~\cite{transformer-conv} with $4$ heads of width
+$d = d_h/4$. For node $i$ and in-neighbor $j \in \mathcal{N}(i)$, each head
+computes
+\begin{equation}
+\alpha_{ij} = \mathrm{softmax}_{j \in \mathcal{N}(i)}\!\left(
+\frac{(W_q h_i)^\top (W_k h_j + W_e e_{ij})}{\sqrt{d}} \right),
+\label{eq:attn}
+\end{equation}
+\begin{equation}
+h_i' = W_r h_i + \textstyle\sum_{j \in \mathcal{N}(i)} \alpha_{ij}
+\left( W_v h_j + W_e e_{ij} \right),
+\label{eq:transformerconv}
+\end{equation}
+\begin{equation}
+h_i \leftarrow h_i + \mathrm{ReLU}(h_i'),
+\label{eq:noderesidual}
+\end{equation}
+with the heads concatenated. The softmax normalizes over a pore's candidate
+neighbors, so attention is a competition among the $70.6$ candidates around an
+average pore, of which $1.84$ are real (validation, $\gamma = 5$); the edge term $W_e e_{ij}$
+lets the image evidence along an edge decide how much its neighbor counts. The
+edge update is a two-layer MLP over the edge and its freshly updated
+endpoints:
+\begin{equation}
+z_{ij} = \mathrm{ReLU}\!\left(W^{(1)} [h_i \Vert e_{ij} \Vert h_j] + b^{(1)}\right),
+\label{eq:edgehidden}
+\end{equation}
+\begin{equation}
+e_{ij} \leftarrow \mathrm{LayerNorm}\!\left(e_{ij} + W^{(2)} z_{ij} + b^{(2)}\right).
+\label{eq:edgeupdate}
+\end{equation}
+Dropout ($0.15$) is applied to the attention weights and to both updates
+during training. A linear head
+gives one logit per directed edge,
+\begin{equation}
+y_{ij} = w_{\mathrm{out}}^\top e_{ij} + b_{\mathrm{out}},
+\label{eq:logit}
+\end{equation}
+and $\hat{E} = \{(i,j) : \tfrac{1}{2}(\sigma(y_{ij}) + \sigma(y_{ji})) \ge \tau\}$.
+The model has $1.38$\,M parameters.
+
+\subsection{Training Objective}
+\label{sec:objective}
+
+At $\gamma = 5$ there are about $37$ negative candidates per positive
+(Table~\ref{tab:gamma}). We use a class-balanced binary cross-entropy with
+positive weight $w = N_-/N_+$ computed per batch, plus a node-degree prior:
+\begin{equation}
+\mathcal{L} = \mathcal{L}_{\mathrm{BCE}} + \lambda \frac{1}{N}\sum_{i=1}^{N}
+\Big( \textstyle\sum_{j} \sigma(y_{ij}) - d^\star_i \Big)^2 ,
+\label{eq:loss}
+\end{equation}
+where the inner sum runs over pore $i$'s outgoing directed candidates (one per
+undirected edge) and $d^\star_i$ is its ground-truth degree. The prior
+penalizes the \emph{expected} degree, a sum of probabilities, so it controls
+how many edges a pore emits but is indifferent to which candidate carries the
+mass, and, being squared, to the sign of the error. Its gradient with respect
+to each of pore $i$'s outgoing logits is $2\lambda(\hat{d}_i - d^\star_i)\,\sigma'(y_{ij})/N$,
+which vanishes for saturated logits: it reshapes uncertain edges and leaves
+confident ones alone. We use $\lambda = 0.01$.
+
+\subsection{Training Data and Augmentation}
+\label{sec:augmentation}
+
+\begin{figure*}[t]
+  \centering
+  \captionsetup[sub]{skip=1pt}
+  \begin{subfigure}{0.155\linewidth}
+    \includegraphics[width=\linewidth]{figures/aug_tilted_crop}
+    \caption{Tilted crop}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.155\linewidth}
+    \includegraphics[width=\linewidth]{figures/aug_rotated_crop}
+    \caption{Rotated crop}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.155\linewidth}
+    \includegraphics[width=\linewidth]{figures/aug_drop_before}
+    \caption{Chain $A\!-\!B\!-\!C$}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.155\linewidth}
+    \includegraphics[width=\linewidth]{figures/aug_drop_after}
+    \caption{Drop $B$, bridge}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.155\linewidth}
+    \includegraphics[width=\linewidth]{figures/aug_add_before}
+    \caption{Edge $A\!-\!C$}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.155\linewidth}
+    \includegraphics[width=\linewidth]{figures/aug_add_after}
+    \caption{Split $A\!-\!B\!-\!C$}
+  \end{subfigure}
+  \caption{\textbf{Training augmentation.} (a) A tilted window cut from the
+  $640 \times 480$ source keeps every pore and fills the corners with real
+  ridges; (b) rotating an already-cut crop by the same angle loses pores and
+  pads the corners. (c--f) Topology-aware pore augmentation. Cyan: pores; green:
+  ground-truth edges; magenta: edges and pores created by the augmentation.}
+  \label{fig:augmentation}
+\end{figure*}
+
+Only $24$ annotated fingerprints are available for training, so variety comes from the data
+pipeline (Figure~\ref{fig:augmentation}). Validation and test images receive
+none of it and are never resampled.
+
+\textbf{Online tilted source cropping.} Each training sample is a fresh
+$320 \times 240$ window cut from a $640 \times 480$ source at a random position
+and, with probability $0.5$, a random tilt in $[-45^\circ, 45^\circ]$. The
+window's $400$\,px diagonal is shorter than the source's $480$\,px side, so a
+tilted window always fits: no pore is lost and no corner is padded. Untilted
+windows are cut at integer offsets, without interpolation, so half of the
+training images match the resampling-free val/test images. Windows with fewer
+than $80$ pores or $50$ edges are rejected.
+
+\textbf{Topology-aware pore augmentation.} With probability $0.5$ we drop $5\%$
+of the pores, restricted to degree $\le 2$; when a dropped pore $B$ had
+neighbors $A$ and $C$, the candidate $A\!-\!C$ is labeled \emph{positive}.
+Without this bridge it would be a negative and the model would learn to reject
+exactly the gap-spanning edges it needs when a detector misses a pore.
+Symmetrically, with probability $0.5$ we split true edges at a jittered point
+near their midpoint, inserting a pore (as many splits as $5\%$ of the pore
+count).
+
+\textbf{Other augmentation.} Horizontal and vertical flips and $1$\,px Gaussian
+jitter on pore coordinates (each $p = 0.5$); brightness and contrast jitter
+(factors in $1 \pm 0.35$ and $1 \pm 0.30$) and Gaussian blur ($p = 0.5$).
+
+% ============================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+
+\textbf{Data and splits.} PolyU-HRF~\cite{polyu-hrf} at $1200$\,dpi. Training
+uses $24$ DB~II source fingerprints ($640 \times 480$), cropped online. Validation
+uses $54$ fixed $320 \times 240$ crops ($3 \times 3$ grid) of $6$ further DB~II
+sources. The split is grouped \emph{by source fingerprint}: overlapping crops
+of one fingerprint never straddle train and validation. Test is all $30$
+images of DBI-A ($320 \times 240$), a different acquisition session that is
+also darker (mean intensity $0.430$ vs.\ $0.619$ on the validation crops). Pore locations
+come from~\cite{db1-annotation, db2-annotation}; ridge connectivity was
+annotated by our research group. Graphs are built on annotated pores. The
+images are licensed and not redistributed; the repository's \texttt{DATA.md}
+explains how to obtain and place them.
+
+\textbf{Training.} Adam (learning rate $10^{-3}$, weight decay $10^{-5}$),
+batch size $5$ graphs, $150$ epochs of $240$ crops ($10$ per source),
+ReduceLROnPlateau on validation loss (factor $0.75$, patience $5$, minimum
+$10^{-5}$), ImageNet-initialized backbone. The checkpoint with the best
+validation $F_1$ is kept. Seeds set Python, NumPy, PyTorch and the data-loader
+generator. All $27$ runs share one configuration file
+(\texttt{configs/sweep.toml}) and differ only in the listed override.
+
+\textbf{Metrics and operating point.} An undirected candidate's score is the
+mean of its two directed probabilities. The threshold $\tau$ maximizes $F_1$ on
+the pooled validation edges ($200$-point sweep) and is applied unchanged to
+test; no test data enters any choice. We report detection rate
+$\mathrm{DR} = \mathrm{TP}/(\mathrm{TP}{+}\mathrm{FN})$, false discovery rate
+$\mathrm{FDR} = \mathrm{FP}/(\mathrm{TP}{+}\mathrm{FP})$ and $F_1$, computed
+per test image and averaged over the $30$ images. DR and FDR are the quantities
+the MST paper reports.
+
+\textbf{Seeds and noise.} The headline configuration was trained with seeds $0$
+and $1$; every ablation and sweep row with seed $0$, and the no-tilt ablation
+also with seed $1$. The two base seeds differ by $0.28$ $F_1$ and the two
+no-tilt seeds by $0.42$, so we treat a single-seed difference below about
+$0.4$ as unresolved. Three seeds per ablation were planned and not run
+(Sec.~\ref{sec:limitations}).
+
+\textbf{Baselines.} (i) The MST~\cite{mauricio-mst}, quoted as published on
+DBI-A; no public implementation exists and we did not reimplement it, so its
+protocol (candidate set, thresholding) differs from ours. (ii) Ablated versions
+of our model, which are the controlled comparisons.
+
+\textbf{Hardware.} Evaluation numbers were re-computed for this report on one
+NVIDIA RTX~3060 (12\,GB); scoring all $27$ checkpoints takes $61$\,s and
+reproduces the stored results to $10^{-8}$. The training GPU was not recorded
+in the checkpoints; \texttt{train1.py} now logs it.
+
+% ============================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Candidate Radius}
+\label{sec:gamma}
+
+% scripts/candidate_stats.py (validation crops only, no model)
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}cccc@{}}
+\toprule
+$\gamma$ & Cand./img & GT retained (\%) & neg:pos \\
+\midrule
+2 & \phantom{0}2\,113 & \phantom{0}99.13 & \phantom{0}6.0 \\
+3 & \phantom{0}4\,666 & \phantom{0}99.93 & 14.4 \\
+4 & \phantom{0}7\,895 & \phantom{0}99.99 & 25.0 \\
+\textbf{5} & 11\,633 & 100.00 & 37.4 \\
+6 & 15\,733 & 100.00 & 50.9 \\
+8 & 24\,406 & 100.00 & 79.5 \\
+\bottomrule
+\end{tabular}
+\caption{Candidate set versus radius, on the $54$ validation crops
+($\dbar = 15.7$\,px), with no model involved. Retention is the recall
+ceiling.}
+\label{tab:gamma}
+\end{table}
+
+Table~\ref{tab:gamma} measures the candidate set alone. Retention saturates
+early ($99.1\%$ at $\gamma = 2$), so recall alone would allow a tighter radius.
+The augmentation sets a stricter floor: a bridged edge $A\!-\!C$ spans two
+ridge steps, $1.83\,\dbar$ on average ($p_{95}$ $2.74\,\dbar$, over $14{,}621$
+degree-two validation pores), and its positive label is usable only if it is a
+candidate. That holds for $65.6\%$ of bridges at $\gamma = 2$, $97.7\%$ at
+$\gamma = 3$ and $99.97\%$ at $\gamma = 5$. We fixed $\gamma = 5$ on these
+model-free grounds; Sec.~\ref{sec:sweeps} shows the trained model is
+insensitive to it in $[3, 7]$.
+
+\subsection{Main Result}
+\label{sec:main}
+
+% scripts/eval_runs.py --runs 'runs/base_seed*.pt'
+\begin{table}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Method & DR (\%)\,$\uparrow$ & FDR (\%)\,$\downarrow$ & $F_1$ (\%)\,$\uparrow$ \\
+\midrule
+MST~\cite{mauricio-mst}, published$^{\ast}$ & 94.1 & 3.9 & 95.1$^\dagger$ \\
+\midrule
+Ours, seed 0 & 98.59 & 1.99 & 98.30 \\
+Ours, seed 1 & 98.39 & 2.35 & 98.02 \\
+Ours, mean$\pm$std & $\mathbf{98.49 \pm 0.14}$ & $\mathbf{2.17 \pm 0.25}$ & $\mathbf{98.16 \pm 0.20}$ \\
+\bottomrule
+\end{tabular}
+\caption{Ridge reconstruction on the $30$ DBI-A test images, $\tau$ selected on
+validation. $^{\ast}$Different protocol and candidate set, not re-run by us;
+$^\dagger$computed from the published DR and FDR. Mean and sample standard
+deviation over the $2$ seeds.}
+\label{tab:main}
+\end{table}
+
+Table~\ref{tab:main} gives the answer to the research question. Both seeds
+exceed the MST's published detection rate by more than $4$ points while
+cutting its false discovery rate by $40$--$49\%$, so the falsification condition of
+Sec.~\ref{sec:intro} is not met. The seed spread ($0.20$ $F_1$) is an order
+of magnitude below the gap. The comparison is nonetheless indicative rather
+than like-for-like: the MST figures were obtained under its own candidate set
+and operating point, and re-running it under our protocol is the first
+missing experiment (Sec.~\ref{sec:limitations}).
+
+\subsection{Where the Errors Are}
+\label{sec:degree}
+
+% scripts/error_by_degree.py --ckpt runs/base_seed0.pt
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Edge group & GT edges & DR (\%) & FDR (\%) & Misses \\
+\midrule
+Touches deg.\,$\ge 3$ pore & \phantom{0}\,814 & 86.73 & 1.67 & 108 \\
+Only deg.\,$\le 2$ pores   & 11\,111 & 99.44 & 2.06 & \phantom{0}62 \\
+\bottomrule
+\end{tabular}
+\caption{Errors by ground-truth node degree (seed 0, val-selected $\tau$,
+pooled over the $30$ test images). The two groups partition the candidates.}
+\label{tab:degree}
+\end{table}
+
+The formulation's motivation is that bifurcations need no special handling,
+which is testable. Table~\ref{tab:degree} splits test edges by the
+ground-truth degree of their endpoints. Ordinary edges are nearly saturated
+($99.44\%$ DR); edges touching a bifurcation are recovered at $86.73\%$. These
+are $6.8\%$ of the ground truth but $63.5\%$ of all misses. Their FDR is
+\emph{lower} ($1.67\%$ vs.\ $2.06\%$): at a bifurcation the model omits real
+branches rather than inventing false ones. The formulation therefore
+\emph{can} represent bifurcations, which the MST cannot, but the model
+under-uses that freedom.
+
+% ============================================================================
+\section{Ablations}
+\label{sec:ablations}
+
+% scripts/eval_runs.py (abl_*_seed{0,1}, base_seed{0,1})
+\begin{table}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lccccr@{}}
+\toprule
+Configuration (seed 0) & val $F_1$ & DR & FDR & $F_1$ & $\Delta F_1$ \\
+\midrule
+Full model                     & 99.17 & 98.59 & 1.99 & 98.30 & --- \\
+\quad\emph{full model, seed 1} & 99.11 & 98.39 & 2.35 & 98.02 & $-0.28$ \\
+\midrule
+$-$ tilted source cropping     & 99.10 & 98.56 & 2.31 & 98.12 & $-0.18$ \\
+\quad\emph{same, seed 1}       & 99.00 & 98.42 & 2.99 & 97.70 & $-0.60$ \\
+$-$ degree prior ($\lambda{=}0$) & 99.12 & 98.81 & 2.56 & 98.12 & $-0.18$ \\
+$-$ intensity variance $s^2$   & 99.10 & 99.07 & 2.97 & 98.03 & $-0.27$ \\
+$-$ topology-aware pore aug.   & 99.02 & 98.92 & 2.97 & 97.96 & $-0.34$ \\
+$-$ ImageNet initialization    & 99.10 & 99.01 & 3.19 & 97.89 & $-0.41$ \\
+Feature stride $8$ (vs.\ $4$)  & 99.03 & 97.43 & 2.07 & 97.67 & $-0.63$ \\
+\bottomrule
+\end{tabular}
+\caption{Ablations: each row removes one component; all at $150$ epochs, $\tau$
+from validation, test scores averaged over $30$ images. $\Delta F_1$ is against
+the seed-0 full model. Italic rows show seed-to-seed variation.}
+\label{tab:ablation}
+\end{table}
+
+Table~\ref{tab:ablation} removes one component at a time. Read against the
+measured noise, it supports fewer conclusions than its ordering suggests.
+
+\textbf{Resolved: feature resolution.} Halving the feature-map resolution
+(stride $8$, identical depth and parameter count) is the only change whose
+cost ($-0.63$) exceeds both observed seed gaps, and the only one that acts
+through \emph{recall}: DR drops to $97.43\%$, below both full-model seeds
+($98.59$, $98.39$), while FDR stays within their range. Mechanistically, a
+stride-$8$ cell spans $8$\,px while a ground-truth edge averages $13.9$\,px on
+validation, so the $k$ samples of a short edge fall into one or two cells, and
+adjacent pores become hard to tell apart.
+
+\textbf{Consistent but unresolved: operating-point shifts.} Removing ImageNet
+initialization, the intensity-variance feature, or the pore augmentation
+raises FDR to $2.97$--$3.19\%$, above both full-model seeds, while DR rises to
+$98.9$--$99.1\%$. All three move the model in the same direction, toward
+recall at the cost of precision, but their $F_1$ costs ($0.27$--$0.41$) are
+within seed noise, so we cannot rank them or claim any is necessary.
+
+\textbf{Not resolved: tilted cropping and the degree prior.} At seed $0$ both
+cost $0.18$, well inside the $0.28$ base spread. Tilted cropping was run with
+two seeds; its mean ($97.91$) is $0.25$ below the full model's ($98.16$), and
+its own seeds differ by $0.42$. We read this as no measurable effect at this
+sample size, not as evidence the component is useless.
+
+\subsection{Hyperparameter Sensitivity}
+\label{sec:sweeps}
+
+% scripts/eval_runs.py (sweep_*_seed0)
+\begin{table*}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{7pt}
+\begin{tabular}{@{}l@{\hspace{6pt}}ccccc@{}}
+\toprule
+\multicolumn{6}{@{}l}{val $F_1$ / test $F_1$ (\%), seed 0; default in bold} \\
+\midrule
+$\gamma$  & 3: 99.16/98.19 & 4: 99.06/98.11 & \textbf{5} & 6: 99.16/98.02 & 7: 99.05/98.12 \\
+$\lambda$ & 0: 99.12/98.12 & .001: 99.13/97.93 & \textbf{.01} & .1: 99.05/97.96 & \\
+$d_h$     & 64: 98.98/97.92 & 96: 99.08/98.05 & \textbf{128} & 192: 99.11/98.03 & 256: \emph{diverged} \\
+$k$       & 8: 99.13/98.16 & 16: 99.12/98.15 & \textbf{24} & 32: 99.07/97.91 & 48: 98.84/97.67 \\
+$C$       & 16: 99.11/98.16 & 24: 99.08/98.00 & \textbf{32} & 48: 99.04/98.06 & 64: 99.12/98.19 \\
+\bottomrule
+\end{tabular}
+\caption{One-at-a-time hyperparameter sweeps around the default (bold column:
+val $F_1$ $99.17$ / test $F_1$ $98.30$). $\gamma$: candidate radius; $\lambda$:
+degree-prior weight; $d_h$: GNN width; $k$: samples per edge; $C$: backbone
+channels.}
+\label{tab:sweeps}
+\end{table*}
+
+Table~\ref{tab:sweeps} varies one hyperparameter at a time around a default
+that was fixed \emph{before} the sweep; no value was re-selected from it. The
+default has the highest validation $F_1$ in every block, but its margin over
+the runner-up is at most $0.06$, and every converged run except $k = 48$ lies within $0.4$ test $F_1$
+of it. The method is insensitive to these choices near the default, and the
+data do not show the default to be optimal. Two runs stand out. $k = 48$ is
+the only converged run with clearly lower validation $F_1$ ($98.84$): at
+stride $4$, $24$ samples already oversample a $14$\,px edge about $7\times$,
+so additional samples mostly repeat cells while enlarging the edge projection
+($kC + 4$ inputs). $d_h = 256$ diverged (Sec.~\ref{sec:limitations}).
+Widening either branch ($d_h = 192$, $C = 64$) brings no gain, so together with
+the stride ablation the evidence points to spatial resolution, not capacity,
+as the binding constraint.
+
+% ============================================================================
+\section{Limitations and Failure Analysis}
+\label{sec:limitations}
+
+\textbf{Divergence at $d_h = 256$.} This run never trained: its training loss
+ends at $2.26$, against $\le 0.021$ for every other run, and its best
+validation $F_1$ ($0.117$) occurs at epoch $35$. The loss does not decrease, so
+this is an optimization failure at the shared learning rate $10^{-3}$, not
+overfitting or a capacity effect, and we report no score for it. The likely
+cause is that the edge-update MLP's input width ($3d_h$) grows with $d_h$
+under an unchanged learning rate and initialization. Resolving it needs a
+lower learning rate or warm-up for that width, which we did not run.
+
+\textbf{Too few seeds.} The plan (\texttt{configs/sweep.toml}) called for three
+seeds per ablation; we ran two for the full model and one for most ablations.
+Consequently five of six ablation effects are within noise
+(Sec.~\ref{sec:ablations}), and a two-seed standard deviation is itself a
+crude estimate. The planned separate ablations of pore dropping, pore adding
+and coordinate jitter were also not run. Resolving effects of $0.2$--$0.4$
+$F_1$ would need on the order of five seeds per row.
+
+\textbf{Baseline not re-run.} The MST numbers come from its paper. Without a
+re-implementation on our candidate set and images, the $4.4$-point DR margin
+mixes the method difference with protocol differences.
+
+\textbf{Bifurcations.} The model misses $13.3\%$ of bifurcation edges. The
+degree prior cannot help: it is symmetric and only constrains a pore's total
+expected degree. Branches at a bifurcation are also the rarest local
+configuration in training ($6.8\%$ of edges). A degree-aware loss weight is
+implemented (\texttt{minutia\_weight} in \texttt{losses.py}) but disabled in
+all runs and untested; it is the next experiment.
+
+\textbf{Possible under-training.} Several runs reach their best validation
+$F_1$ within the last ten of $150$ epochs (\eg no degree prior: epoch $148$,
+no ImageNet: $147$, stride $8$: $145$). An ablation that converges more slowly is then penalized by the epoch
+budget rather than by the missing component.
+
+\textbf{Annotated pores, small test set.} All graphs use annotated pores, so
+detection errors, which a deployed system would face, are simulated in
+training but never evaluated. The test set is $30$ images from one session;
+per-image averaging gives each equal weight regardless of its edge count.
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+Treating pore-based ridge reconstruction as independent edge classification,
+with learned image evidence sampled along each candidate edge and refined by a
+graph network, recovers $98.5\%$ of ridge connections at a $2.2\%$ false
+discovery rate on a test session never seen in training, with $1.38$\,M
+parameters. This exceeds the published spanning-tree result, though not yet
+under a shared protocol. The formulation admits bifurcations by
+construction, and bifurcations are now where most errors are: the model
+recovers $86.7\%$ of their edges against $99.4\%$ elsewhere. Of the design
+choices we ablated, only feature-map resolution has an effect we can
+distinguish from seed noise, which makes resolution, rather than capacity, the
+place to look next, together with a degree-aware loss for bifurcations and
+more seeds per ablation.
+
+{\small
+\bibliographystyle{ieeenat_fullname}
+\bibliography{references}
+}
+
+% ============================================================================
+\onecolumn
+\section*{Contribution Table}
+\label{sec:contrib}
+
+{\small
+\setlength{\tabcolsep}{5pt}
+\noindent\begin{tabularx}{\linewidth}{@{}p{5.2cm}p{5.6cm}X@{}}
+\toprule
+Component & Origin & What I changed \\
+\midrule
+Images, pore locations & PolyU-HRF~\cite{polyu-hrf}; pore annot.~\cite{db1-annotation, db2-annotation} & Unmodified; not redistributed \\
+Ridge-edge annotations & Research group & Unmodified \\
+ResNet-18 + ImageNet weights & torchvision 0.27 & Truncated after layer2, layer2 dilated (stride 4), 1-channel conv1 by RGB averaging, $1{\times}1$ projection \\
+TransformerConv layer & PyTorch Geometric 2.7 & Unmodified layer, inside my residual node update \\
+Candidate graph, edge features, bidirectional encoding, edge update, loss, degree prior & Mine & Written from scratch (\texttt{src/helper.py}, \texttt{architecture.py}, \texttt{losses.py}) \\
+Online tilted cropping, pore augmentation & Mine & Written from scratch (\texttt{src/helper.py}) \\
+Training, sweep runner, evaluation, analysis, smoke test & Mine & Written from scratch (\texttt{src/}, \texttt{scripts/}) \\
+MST baseline & \cite{mauricio-mst} & Published numbers quoted; not re-implemented \\
+\bottomrule
+\end{tabularx}
+}
+
+\section*{AI Tool Declaration}
+\label{sec:ai}
+
+I used Claude Code (Anthropic) as a coding assistant during development:
+writing, refactoring and debugging code in \texttt{src/} and
+\texttt{scripts/}, generating figure scaffolding, and, for this submission,
+drafting this report and the repository documentation from my paper draft and
+experiment outputs. Every number in the report is printed by a script in the
+repository, and the evaluation was re-run end to end to confirm them.
+
+\end{document}
