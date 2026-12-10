@@ -43,6 +43,43 @@ the PolyU-HRF images are licensed and not included; once the real data is in pla
 instead. The printed scores are meaningless after 2 epochs — the test checks that
 every stage runs.
 
+## Training, seed by seed
+
+**Results for every run and seed — the exact command, best epoch, threshold and test
+scores — are in [RESULTS.md](RESULTS.md).** Per-epoch training curves (train loss,
+val loss, val F1) for each run are in [`runs/history/`](runs/history/).
+
+One training run is one call to `src/train1.py`. The headline model, seeds 0 and 1:
+
+```bash
+python src/train1.py --epochs 150 --pretrained --feature-stride 4 --gamma 5 --degree-lambda 0.01 \
+    --k 24 --backbone-channels 32 --hidden 128 --crop-rot-p 0.5 --crop-rot-max 45.0 \
+    --samples-per-source 10 --seed 0 --save-path runs/base_seed0.pt
+python src/train1.py ...same flags... --seed 1 --save-path runs/base_seed1.pt
+```
+
+It prints one line per epoch (`ep 001 | train ... | val ... | F1 0.xxxx@thr | lr ...`),
+keeps the best-validation-F1 weights, and at the end prints the test DR/FDR/F1 at the
+validation-selected threshold. Then score the checkpoints the way the report does
+(per-image averaged; the training printout is pooled over edges, so it differs
+slightly):
+
+```bash
+python scripts/eval_runs.py --runs 'runs/base_seed*.pt'
+```
+
+```
+checkpoint                    g   ep   thr  valF1     DR   FDR     F1 | poolF1
+base_seed0                    5  150 0.985  99.17  98.59  1.99  98.30 |  98.27
+base_seed1                    5  150 0.985  99.11  98.39  2.35  98.02 |  97.99
+
+base, n=2 seeds: DR 98.49+-0.14  FDR 2.17+-0.25  F1 98.16+-0.20 (sample std)
+```
+
+Any other run is the same command with one flag changed (listed per run in
+RESULTS.md), or by name through the manifest:
+`python src/run_sweep.py --only abl_stride8 --seeds 0`.
+
 ## Reproduce the headline result
 
 Requires the real data ([DATA.md](DATA.md)) and a GPU.
@@ -72,6 +109,7 @@ loss/F1 history) and a log.
 | Table 3 (errors by node degree) | `python scripts/error_by_degree.py --ckpt runs/base_seed0.pt` |
 | Failure analysis (d_h=256 divergence, best epochs) | `python scripts/training_summary.py` |
 | Train any single run | `python src/run_sweep.py --only abl_stride8` |
+| RESULTS.md + `runs/history/*.csv` (per run, per seed) | `python scripts/export_results.py` |
 
 `runs/eval_summary.json` is committed: it is the exact output of `eval_runs.py` that the
 report's tables were filled from. Checkpoints (~5 MB each, 150 MB total) are not
@@ -99,11 +137,14 @@ scripts/
   error_by_degree.py    Table 3
   candidate_stats.py    Table 1 and the gamma/bridge analysis
   training_summary.py   per-run training curves summary
+  export_results.py     writes RESULTS.md and runs/history/*.csv
   smoke_test.py         end-to-end check on tiny data
   make_synthetic_data.py  synthetic data in the real on-disk layout
 configs/sweep.toml  every run's configuration
 fingerprint_tracing_split.json  train/val split by source fingerprint (ids only)
 runs/eval_summary.json          evaluation output behind the report's tables
+runs/history/                   per-epoch train/val curves of every run (CSV)
+RESULTS.md                      every run, seed by seed (generated)
 report/             LaTeX source and PDF of the report
 visualization/      figure-generation scripts and exploratory notebooks (not used for any number)
 ```
