@@ -26,10 +26,10 @@ def degree_loss(logits, edge_index, y_true, num_nodes, over_weight=1.0):
       and p(v->u) to v, so each node accumulates exactly its incident-edge probs
       = its degree. No fwd/rev split, so it is correct under batching (PyG offsets
       node indices per graph; a global logits[:M] split would mix graphs);
-    - OVER-prediction is penalized `over_weight`x harder than under-prediction,
-      countering the FP-at-endpoints bias of pos_weight'd BCE (deg-1 nodes that
-      gain a spurious edge). Bifurcations under-predict, so the heavy branch
-      never touches them.
+    - optionally, OVER-prediction can be penalized `over_weight`x harder than
+      under-prediction. batch_total_loss calls this with the default
+      over_weight=1.0, so in every reported run the prior is a plain, symmetric
+      squared error (Eq. 6 of the report).
     """
     p   = torch.sigmoid(logits)            # all directed edges
     src = edge_index[0]
@@ -45,16 +45,13 @@ def degree_loss(logits, edge_index, y_true, num_nodes, over_weight=1.0):
 def batch_total_loss(logits, batch, degree_lambda=1e-3, minutia_weight=3.0, device='cpu'):
     """Total edge loss = main classification + degree cardinality prior.
 
-    main term : class-balanced, minutia-weighted BCE. pos_weight = neg/pos handles
-        the ~35x class imbalance; separately, any candidate edge with an endpoint
-        at GT degree >= 3 (a bifurcation or ridge crossing) counts `minutia_weight`x
-        in the average, true or false alike — not just the true positives, since
-        false candidates near a minutia share the same ambiguous local geometry.
-        Measured on test: such edges are missed 15% of the time vs 0.7% for edges
-        between plain (degree <= 2) ridge points, and account for the majority of
-        all misses despite being a small share of true edges. minutia_weight=1.0
-        recovers plain bce_raw.mean().
-    deg  term : degree_loss — node cardinality prior (asymmetric L2).
+    main term : class-balanced BCE. pos_weight = neg/pos (computed per batch)
+        handles the ~35x class imbalance. Optionally, any candidate edge with an
+        endpoint at GT degree >= 3 (a bifurcation or crossing) can count
+        `minutia_weight`x in the average. train1.py passes minutia_weight=1.0, which
+        reduces this to plain bce_raw.mean(): every reported run is unweighted.
+        (The signature default of 3.0 is NOT what was trained -- do not rely on it.)
+    deg  term : degree_loss -- node cardinality prior (symmetric L2 as called here).
     """
     y = batch.y
     pos = (y == 1).sum().item()

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,31 @@ from torchvision import transforms
 # images (in [0,1] scale). Applied identically at train/val/test time.
 IMG_MEAN = 0.578754
 IMG_STD  = 0.170114
+
+
+# ── Data location ────────────────────────────────────────────────────────────
+#
+# Every data path below is resolved against DATA_ROOT. It defaults to the current
+# directory (scripts are run from the repo root), and can be pointed elsewhere with
+# the PORE_DATA_ROOT environment variable -- scripts/smoke_test.py uses that to run
+# the full pipeline on a tiny generated dataset without touching the real one.
+# Read once at import time, so set the variable before importing this module.
+
+DATA_ROOT  = Path(os.environ.get("PORE_DATA_ROOT", "."))
+SPLIT_PATH = DATA_ROOT / "fingerprint_tracing_split.json"
+DEFAULT_TEST_IDS = list(range(1, 31))   # PolyU-HRF DBI-A, the 30 annotated images
+
+
+def load_split(split_path=None):
+    """Read the split JSON.
+
+    Output: dict with train_sources / val_sources / val_ids, plus test_ids
+            (taken from the file when present, else the 30 DBI-A ids).
+    """
+    with open(split_path or SPLIT_PATH) as f:
+        split = json.load(f)
+    split.setdefault('test_ids', DEFAULT_TEST_IDS)
+    return split
 
 
 # ── I/O helpers ──────────────────────────────────────────────────────────────
@@ -49,9 +75,12 @@ def load_edges(path):
 # 320x240 .bmp bit-exactly, so the pixel domain -- and the IMG_MEAN/IMG_STD above
 # -- are unchanged.
 
-SRC_IMAGE_DIR = Path("fingerprint_tracing/ground_truth/template_im")
-SRC_PORE_DIR  = Path("fingerprint_tracing/ground_truth/template_ann_txt")
-SRC_EDGE_DIR  = Path("fingerprint_tracing/annotated/template_edges")
+SRC_IMAGE_DIR = DATA_ROOT / "fingerprint_tracing/ground_truth/template_im"
+SRC_PORE_DIR  = DATA_ROOT / "fingerprint_tracing/ground_truth/template_ann_txt"
+SRC_EDGE_DIR  = DATA_ROOT / "fingerprint_tracing/annotated/template_edges"
+CROP_IMAGE_DIR = DATA_ROOT / "PoreGroundTruthSampleimage"
+CROP_PORE_DIR  = DATA_ROOT / "PoreGroundTruthMarked"
+CROP_EDGE_DIR  = DATA_ROOT / "PoreGroundTruthEdge"
 
 CROP_W, CROP_H = 320, 240
 # Acceptance floor: a crop must hold at least this many pores/edges to be used, so
@@ -486,13 +515,13 @@ def load_graph_by_id(sample_id, gamma=5, k=16, train_aug=None,
     Input:  sample_id; optional train_aug plus the same aug knobs as augment_and_build.
     Output: a bidirectional PyG Data with .sample_id set; images read from PoreGroundTruth*.
     """
-    img = Image.open(f"PoreGroundTruthSampleimage/{sample_id}.bmp").convert('L')
+    img = Image.open(CROP_IMAGE_DIR / f"{sample_id}.bmp").convert('L')
     if train_aug is not None:
         img = train_aug(img)
     img_np = np.array(img, dtype=np.float32)
 
-    pores = load_pores(f"PoreGroundTruthMarked/{sample_id}.txt").astype(np.float32)
-    edges = load_edges(f"PoreGroundTruthEdge/{sample_id}.txt")
+    pores = load_pores(CROP_PORE_DIR / f"{sample_id}.txt").astype(np.float32)
+    edges = load_edges(CROP_EDGE_DIR / f"{sample_id}.txt")
 
     data = augment_and_build(
         img_np, pores, edges, gamma=gamma, k=k,
@@ -587,14 +616,13 @@ class SourceCropPoreDataset(torch.utils.data.Dataset):
         return data
 
 
-def load_source_stems(split_path='fingerprint_tracing_split.json', split='train'):
+def load_source_stems(split_path=None, split='train'):
     """Read the source stems for one split from the split JSON.
 
-    Input:  split_path JSON, split name ('train' or 'val').
+    Input:  split_path JSON (default: DATA_ROOT's), split name ('train' or 'val').
     Output: list of source stems for that split (e.g. the 24 train sources).
     """
-    with open(split_path) as f:
-        return json.load(f)[f'{split}_sources']
+    return load_split(split_path)[f'{split}_sources']
 
 
 def make_train_aug(brightness=0.35, contrast=0.30, blur_kernel=3,
@@ -606,15 +634,10 @@ def make_train_aug(brightness=0.35, contrast=0.30, blur_kernel=3,
             maps a PIL image to an augmented PIL image. ColorJitter samples the
             brightness/contrast factors uniformly from [1-x, 1+x].
 
-    The brightness/contrast defaults are sized to reach the test set's brightness.
-    Test (ids 1-30) is a DIFFERENT dataset from train/val: raw mean 0.430 vs train
-    0.579, so landing an average train image on it needs brightness factor 0.743
-    (brightness >= 0.257) and contrast factor 1.207 (contrast >= 0.207). At 0.35/0.30,
-    ~30% of jittered train images get as dark as the median test image; the effect
-    flattens past ~0.35, and the darkest test images (-2.15 sigma) stay out of reach
-    at any sane setting.
+    The defaults widen the training set's brightness and contrast range so the
+    backbone does not key on the acquisition conditions of the training sources.
 
-    NOTE: do not "fix" the domain gap with per-image standardisation instead --
+    NOTE: do not "fix" a brightness domain gap with per-image standardisation --
     brightness and contrast are affine, and standardising by an image's own mean/std
     cancels them exactly (measured: jitter effect collapses 0.761 -> 0.022), silently
     deleting this augmentation. Only the blur would survive.

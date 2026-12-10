@@ -1,0 +1,231 @@
+# Experiment manifest for the paper's Section 4 tables.
+#
+# This file is the plan of record: 48 runs, every one at 150 epochs, all sharing the
+# base config below except for the overrides listed per run. Launch with
+#   python src/run_sweep.py                  # everything, skipping finished runs
+#   python src/run_sweep.py --dry-run        # print the commands and stop
+#   python src/run_sweep.py --only abl_      # just the ablation rows
+#
+# Two invariants worth preserving when editing:
+#   1. `defaults` must reproduce the headline model exactly. Every ablation row is
+#      read as "base minus one thing", so a drifted default silently invalidates the
+#      whole table rather than one row.
+#   2. `name` is the checkpoint filename (runs/{name}_seed{n}.pt), passed to
+#      train1.py as --save-path. It deliberately bypasses train1.py's own suffix
+#      builder so the filename is chosen in exactly one place.
+#
+# Seed policy: 3 seeds wherever a claim rests on a delta (the ablation rows), 1 seed
+# where only the shape of a curve matters (the sweeps). Measured seed spread on this
+# task is ~0.28 F1 points peak-to-peak, so a single-seed difference smaller than that
+# is not evidence of anything -- the sweeps should be read as trends, with the base
+# 3-seed band drawn alongside them.
+
+[defaults]
+epochs = 150
+pretrained = true
+feature-stride = 4
+gamma = 5
+degree-lambda = 0.01
+k = 24
+backbone-channels = 32
+hidden = 128
+crop-rot-p = 0.5
+crop-rot-max = 45.0
+samples-per-source = 10
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Tier 1 -- main result and core ablations (3 seeds each, 21 runs)
+# ─────────────────────────────────────────────────────────────────────────────
+
+[[runs]]
+name = "base"
+seeds = [0, 1, 2]
+desc = "Headline model (report Table 2), and the reference row every ablation subtracts from."
+args = {}
+
+[[runs]]
+name = "abl_norot"
+seeds = [0, 1, 2]
+desc = "No tilted source cropping; windows stay axis-aligned. Isolates the online cropping contribution."
+args = { crop-rot-p = 0.0 }
+
+[[runs]]
+name = "abl_noporeaug"
+seeds = [0, 1, 2]
+desc = "drop_pores and add_pores both off. The topology-aware augmentation as a whole."
+args = { no-pore-aug = true }
+
+[[runs]]
+name = "abl_nodegprior"
+seeds = [0, 1, 2]
+desc = "lambda=0. Removes the node-degree cardinality prior; also the left endpoint of the lambda sweep."
+args = { degree-lambda = 0.0 }
+
+[[runs]]
+name = "abl_noprofvar"
+seeds = [0, 1, 2]
+desc = "profile_var column zeroed, edge_geom_dim still 4 so the model is parameter-identical. Isolates the feature, not capacity."
+args = { no-profile-var = true }
+
+[[runs]]
+name = "abl_noimagenet"
+seeds = [0, 1, 2]
+desc = "Backbone from random init instead of ImageNet weights."
+args = { pretrained = false }
+
+[[runs]]
+name = "abl_stride8"
+seeds = [0, 1, 2]
+desc = "Backbone output stride 8 instead of 4. Same depth and parameter count, half the feature resolution."
+args = { feature-stride = 8 }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Tier 2 -- augmentation operations separated (3 seeds each, 9 runs)
+# abl_noporeaug above turns drop and add off together; these split them, and add
+# the coordinate-jitter row that was never ablated at all.
+# ─────────────────────────────────────────────────────────────────────────────
+
+[[runs]]
+name = "abl_nodrop"
+seeds = [0, 1, 2]
+desc = "drop_pores off (add_pores still on). The missed-detection half, with bridging."
+args = { no-drop-pores = true }
+
+[[runs]]
+name = "abl_noadd"
+seeds = [0, 1, 2]
+desc = "add_pores off (drop_pores still on). The edge-splitting half."
+args = { no-add-pores = true }
+
+[[runs]]
+name = "abl_nonoise"
+seeds = [0, 1, 2]
+desc = "No Gaussian jitter on pore coordinates. Flips and photometric augmentation untouched."
+args = { no-coord-noise = true }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Tier 3 -- hyperparameter sweeps (1 seed each, 18 runs)
+# Every sweep brackets its default on both sides, so the chosen value can be shown
+# to be interior rather than an endpoint.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# gamma: candidate radius. Expect a peak -- below ~4 the bridged edges of the
+# topological augmentation fall outside the radius and the recall ceiling drops;
+# above 5 the radius only adds negatives. gamma=5 is the default.
+[[runs]]
+name = "sweep_gamma3"
+seeds = [0]
+desc = "gamma sweep, below default."
+args = { gamma = 3 }
+
+[[runs]]
+name = "sweep_gamma4"
+seeds = [0]
+desc = "gamma sweep, below default."
+args = { gamma = 4 }
+
+[[runs]]
+name = "sweep_gamma6"
+seeds = [0]
+desc = "gamma sweep, above default."
+args = { gamma = 6 }
+
+[[runs]]
+name = "sweep_gamma7"
+seeds = [0]
+desc = "gamma sweep, above default."
+args = { gamma = 7 }
+
+# lambda: degree-prior weight. Curve is {0, 0.001, 0.01, 0.1}; lambda=0 comes from
+# abl_nodegprior and lambda=0.01 is the base, so only two new runs are needed.
+[[runs]]
+name = "sweep_lam0.001"
+seeds = [0]
+desc = "lambda sweep, below default."
+args = { degree-lambda = 0.001 }
+
+[[runs]]
+name = "sweep_lam0.1"
+seeds = [0]
+desc = "lambda sweep, above default."
+args = { degree-lambda = 0.1 }
+
+# hidden: graph-network width. Dominates parameter count quadratically (~16*d^2 in
+# the four edge-update MLPs alone), so this doubles as the capacity/efficiency curve.
+[[runs]]
+name = "sweep_h64"
+seeds = [0]
+desc = "hidden width sweep, below default."
+args = { hidden = 64 }
+
+[[runs]]
+name = "sweep_h96"
+seeds = [0]
+desc = "hidden width sweep, below default."
+args = { hidden = 96 }
+
+[[runs]]
+name = "sweep_h192"
+seeds = [0]
+desc = "hidden width sweep, above default."
+args = { hidden = 192 }
+
+[[runs]]
+name = "sweep_h256"
+seeds = [0]
+desc = "hidden width sweep, above default."
+args = { hidden = 256 }
+
+# k: CNN sample points per candidate edge. Expect saturation rather than a peak -- a
+# feature cell is 4px at stride 4 while a typical GT edge is ~13px, so k=24 already
+# oversamples short edges; the long candidates at gamma=5 are what justify it.
+[[runs]]
+name = "sweep_k8"
+seeds = [0]
+desc = "k sweep, below default."
+args = { k = 8 }
+
+[[runs]]
+name = "sweep_k16"
+seeds = [0]
+desc = "k sweep, below default."
+args = { k = 16 }
+
+[[runs]]
+name = "sweep_k32"
+seeds = [0]
+desc = "k sweep, above default."
+args = { k = 32 }
+
+[[runs]]
+name = "sweep_k48"
+seeds = [0]
+desc = "k sweep, above default."
+args = { k = 48 }
+
+# C: backbone projection width. Sets the node feature width (C+2) and, with k, the
+# edge_proj input (k*C + 4) -- so k and C are not independent knobs on that layer,
+# they multiply. C additionally sets the node stream, which k does not.
+[[runs]]
+name = "sweep_c16"
+seeds = [0]
+desc = "CNN channel sweep, below default."
+args = { backbone-channels = 16 }
+
+[[runs]]
+name = "sweep_c24"
+seeds = [0]
+desc = "CNN channel sweep, below default."
+args = { backbone-channels = 24 }
+
+[[runs]]
+name = "sweep_c48"
+seeds = [0]
+desc = "CNN channel sweep, above default."
+args = { backbone-channels = 48 }
+
+[[runs]]
+name = "sweep_c64"
+seeds = [0]
+desc = "CNN channel sweep, above default."
+args = { backbone-channels = 64 }

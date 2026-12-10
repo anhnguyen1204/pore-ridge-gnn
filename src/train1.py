@@ -4,7 +4,7 @@ import torch
 from torch_geometric.loader import DataLoader
 
 from helper import (
-    SourceCropPoreDataset, load_graph_by_id, load_source_stems, make_train_aug,
+    SourceCropPoreDataset, load_graph_by_id, load_source_stems, load_split, make_train_aug,
 )
 from losses import batch_total_loss, best_f1_sweep, prf_at_threshold
 from architecture import RidgeGraphNet
@@ -60,19 +60,13 @@ if __name__ == '__main__':
                             'integer offsets and so pixel-exact -- no interpolation blur, matching '
                             'val/test, which are never resampled. 1.0 tilts every crop.')
     parser.add_argument('--samples-per-source', type=int, default=10,
-                       help='crops drawn per source per epoch, so the epoch is 24*this. The '
-                            'default 9 matches the old fixed grid exactly (216/epoch). Raising it '
-                            'does NOT add crop variety (even 9 x 150 epochs already draws 1350 '
-                            'distinct windows per source, ~1.7%% of those available) -- it only '
-                            'adds gradient steps, i.e. it trains longer with a coarser val/LR '
-                            'cadence, and shifts what ReduceLROnPlateau patience=5 means in '
-                            'samples. Prefer --epochs for more training unless val overhead is '
-                            'the bottleneck.')
+                       help='crops drawn per source per epoch, so the epoch is 24*this (240 at '
+                            'the default 10; 9 would match the old fixed 3x3 grid, 216/epoch). '
+                            'Raising it does NOT add crop variety -- it only adds gradient steps '
+                            'between validation passes and shifts what ReduceLROnPlateau '
+                            'patience=5 means in samples. Prefer --epochs for more training.')
     parser.add_argument('--epochs', type=int, default=150,
-                       help='training epochs (default 200). Was 150, but every theta run at 150 '
-                            'peaked at epoch 137-149 with val F1 still climbing, i.e. undertrained. '
-                            'Runs in runs/*_seed*.pt with 150 entries in val_f1_history predate '
-                            'this change.')
+                       help='training epochs. Every reported run (configs/sweep.toml) used 150.')
     parser.add_argument('--pretrained', action='store_true',
                        help='initialize the resnet18 backbone from ImageNet weights instead of '
                             'from scratch (conv1 is adapted to 1-channel input by averaging its '
@@ -105,7 +99,38 @@ if __name__ == '__main__':
                             'the row then isolates the feature, not the capacity. Applied to '
                             'train, val AND test: an ablated feature must be absent everywhere '
                             'or the model is evaluated on an input distribution it never saw.')
+    parser.add_argument('--no-drop-pores', action='store_true',
+                       help='disable ONLY drop_pores (missed-detection simulation, with '
+                            'bridging); add_pores stays on. --no-pore-aug turns off both, so '
+                            'this row separates the two halves of the topological augmentation.')
+    parser.add_argument('--no-add-pores', action='store_true',
+                       help='disable ONLY add_pores (a true edge split at a jittered midpoint); '
+                            'drop_pores stays on.')
+    parser.add_argument('--no-coord-noise', action='store_true',
+                       help='disable the Gaussian jitter on pore coordinates. Geometric flips '
+                            'and photometric augmentation are untouched.')
+    # ── Capacity knobs ────────────────────────────────────────────────────────
+    # Hardcoded constants until the capacity sweeps needed them. As with the
+    # ablation knobs, the defaults MUST reproduce the headline config.
+    parser.add_argument('--k', type=int, default=24,
+                       help='CNN sample points along each candidate edge. With C it sets the '
+                            'edge_proj input width (k*C + edge_geom_dim). Note a feature cell is '
+                            '4px at stride 4 while a typical GT edge is ~13px, so k=24 already '
+                            'oversamples short edges; the long candidates at gamma=5 are what '
+                            'justify it.')
+    parser.add_argument('--backbone-channels', type=int, default=32,
+                       help='channels C the backbone 1x1 projection emits. Sets the node feature '
+                            'width (C+2) and, with k, the edge_proj input. k and C are therefore '
+                            'NOT independent knobs on that layer -- they multiply.')
+    parser.add_argument('--hidden', type=int, default=128,
+                       help='graph-network hidden width d. Dominates parameter count '
+                            'quadratically (the four edge-update MLPs alone are ~16*d^2), unlike '
+                            'k and C which only scale one input projection linearly.')
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--num-workers', type=int, default=16,
+                       help='DataLoader workers for the online-cropping train loader. Every '
+                            'reported run used 16; lower it on small machines (the smoke test '
+                            'uses 2). Does not change what is sampled, only who samples it.')
     # Must stay None: the name is built below from the flags actually passed, and
     # `args.save_path or <computed>` only reaches that fallback when this is falsy.
     # A literal default here (it used to be the template string itself) is truthy,
@@ -118,10 +143,9 @@ if __name__ == '__main__':
     set_seed(args.seed)
 
     # ── Hyperparameters ───────────────────────────────────────────────────────
-    with open('fingerprint_tracing_split.json') as f:
-        _split = json.load(f)
+    _split    = load_split()
     val_ids   = _split['val_ids']
-    test_ids  = list(range(1, 31))
+    test_ids  = _split['test_ids']          # DBI-A ids 1-30 unless the split overrides it
 
     epochs            = args.epochs
     lr                = 1e-3
@@ -134,25 +158,36 @@ if __name__ == '__main__':
                          # headline value, so the full-model filenames are unchanged
                          # and the existing runs/ checkpoints stay addressable.
                          ('_noporeaug' if args.no_pore_aug else '') +
+                         ('_nodrop' if args.no_drop_pores else '') +
+                         ('_noadd' if args.no_add_pores else '') +
+                         ('_nonoise' if args.no_coord_noise else '') +
                          ('_noprofvar' if args.no_profile_var else '') +
                          ('_nodegprior' if args.degree_lambda == 0 else '') +
                          ('_norot' if args.crop_rot_p == 0 else '') +
-                         (f'_gamma{args.gamma:g}' if args.gamma != 5 else ''))
+                         (f'_gamma{args.gamma:g}' if args.gamma != 5 else '') +
+                         # lambda=0 is already tagged _nodegprior above; only the other
+                         # non-default sweep points need a tag of their own.
+                         (f'_lam{args.degree_lambda:g}'
+                          if args.degree_lambda not in (0.0, 1e-2) else '') +
+                         (f'_k{args.k}' if args.k != 24 else '') +
+                         (f'_c{args.backbone_channels}' if args.backbone_channels != 32 else '') +
+                         (f'_h{args.hidden}' if args.hidden != 128 else ''))
     save_path         = (args.save_path or
                         f'runs/theta_sourcecrop{name_suffix}_seed{args.seed}.pt')
     if os.path.dirname(save_path):
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
 
     gamma             = args.gamma
-    k                 = 24
+    k                 = args.k
     degree_lambda     = args.degree_lambda
     minutia_weight    = 1.0
-    backbone_channels = 32
+    backbone_channels = args.backbone_channels
+    hidden            = args.hidden
     use_profile_var   = not args.no_profile_var
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"Using device: {device}" +
-          (f" ({torch.cuda.get_device_name(0)})" if device == 'cuda' else ""))
+    gpu_name = torch.cuda.get_device_name(0) if device == 'cuda' else None
+    print(f"Using device: {device}" + (f" ({gpu_name})" if gpu_name else ""))
     print(f"seed={args.seed}  pretrained={args.pretrained}  "
           f"feature_stride={args.feature_stride}  save_path={save_path}")
 
@@ -160,11 +195,13 @@ if __name__ == '__main__':
     train_aug       = make_train_aug()
     hflip_p         = 0.5
     vflip_p         = 0.5
-    noise_p         = 0.5
+    noise_p         = 0.0 if args.no_coord_noise else 0.5
     noise_std       = 1.0
-    drop_pores_p    = 0.0 if args.no_pore_aug else 0.5
+    # --no-pore-aug is the joint switch; the two single-op flags let the table
+    # separate drop+bridge from add-by-split.
+    drop_pores_p    = 0.0 if (args.no_pore_aug or args.no_drop_pores) else 0.5
     drop_pores_frac = 0.05
-    add_pores_p     = 0.0 if args.no_pore_aug else 0.5
+    add_pores_p     = 0.0 if (args.no_pore_aug or args.no_add_pores) else 0.5
     add_pores_frac  = 0.05
 
     # ── Data loaders ──────────────────────────────────────────────────────────
@@ -191,7 +228,8 @@ if __name__ == '__main__':
     loader_gen.manual_seed(args.seed)
     train_loader = DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True,
-        num_workers=16, pin_memory=(device == 'cuda'), persistent_workers=True,
+        num_workers=args.num_workers, pin_memory=(device == 'cuda'),
+        persistent_workers=args.num_workers > 0,
         worker_init_fn=seed_worker, generator=loader_gen,
     )
 
@@ -208,7 +246,7 @@ if __name__ == '__main__':
     # ── Model ─────────────────────────────────────────────────────────────────
     edge_geom_dim = 4   # [len, sin θ, cos θ, profile_var]
     model = RidgeGraphNet(backbone_channels=backbone_channels, k=k,
-                          hidden=128, dropout=dropout,
+                          hidden=hidden, dropout=dropout,
                           edge_geom_dim=edge_geom_dim,
                           pretrained=args.pretrained,
                           feature_stride=args.feature_stride).to(device)
@@ -287,8 +325,18 @@ if __name__ == '__main__':
         'crop_rot_p':         args.crop_rot_p,
         'samples_per_source': args.samples_per_source,
         'seed':               args.seed,
+        # Provenance: which hardware/software produced this checkpoint. Checkpoints
+        # written before these keys were added do not carry them.
+        'device':             device,
+        'gpu_name':           gpu_name,
+        'torch_version':      torch.__version__,
         'backbone_channels':  backbone_channels,
         'k':                  k,
+        # Required to rebuild the model, not merely informative: model_loader sizes
+        # every layer from these. It defaulted `hidden` to 128 while train1.py
+        # hardcoded the same value, so the two agreed by coincidence -- the moment
+        # hidden is swept, a checkpoint that does not record it cannot be loaded.
+        'hidden':             hidden,
         'edge_geom_dim':      edge_geom_dim,
         # Loss/optim hyperparameters. Recorded because they DO get swept: without them
         # two checkpoints trained at different degree_lambda are indistinguishable on
@@ -304,6 +352,7 @@ if __name__ == '__main__':
         'minutia_weight':     minutia_weight,
         'drop_pores_p':       drop_pores_p,
         'add_pores_p':        add_pores_p,
+        'noise_p':            noise_p,
         'use_profile_var':    use_profile_var,
         'best_epoch':         best_epoch,
         'best_val_loss':      best_val_loss,
