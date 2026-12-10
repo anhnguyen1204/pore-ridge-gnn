@@ -22,7 +22,8 @@ paper under a different protocol; see the report, Sec. 4 and 7.
 
 ## Install
 
-Python 3.12+ (developed on 3.14), one CUDA GPU recommended (CPU works for the smoke test).
+Developed and tested on Python 3.14 (3.11 is the minimum: `tomllib`); one CUDA GPU
+recommended (CPU is enough for the smoke test).
 
 ```bash
 python -m venv .venv && source .venv/bin/activate

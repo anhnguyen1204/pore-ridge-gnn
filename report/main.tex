@@ -49,8 +49,8 @@ connections at a $2.17 \pm 0.25\%$ false discovery rate ($F_1$ $98.16 \pm
 0.20$, two seeds), against the $94.1\%$ / $3.9\%$ published for the
 spanning-tree method under a different protocol. The remaining errors are
 concentrated at bifurcations: edges touching a degree-$\ge 3$ pore are $6.8\%$
-of the ground truth but $63.5\%$ of the misses. Of six single-seed ablations,
-only halving the feature-map resolution produces a change larger than the
+of the ground truth but $63.5\%$ of the misses. Of six ablations, mostly
+single-seed, only halving the feature-map resolution produces a change larger than the
 seed-to-seed spread we measured.
 \end{abstract}
 
@@ -554,7 +554,8 @@ Feature stride $8$ (vs.\ $4$)  & 99.03 & 97.43 & 2.07 & 97.67 & $-0.63$ \\
 \end{tabular}
 \caption{Ablations: each row removes one component; all at $150$ epochs, $\tau$
 from validation, test scores averaged over $30$ images. $\Delta F_1$ is against
-the seed-0 full model. Italic rows show seed-to-seed variation.}
+the seed-0 full model, computed from the values as displayed. Italic rows show
+seed-to-seed variation.}
 \label{tab:ablation}
 \end{table}
 
