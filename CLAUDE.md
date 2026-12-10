@@ -11,12 +11,16 @@ of pores are connected by a ridge. Framed as **binary edge classification on a g
 - **`PoreGroundTruthSampleimage/`, `PoreGroundTruthMarked/`, `PoreGroundTruthEdge/`** —
   the 320×240 image/pore/edge dataset, val+test ids only (see Data below).
 - **`fingerprint_tracing/`** — the 640×480 source images used for online train-time cropping.
-- **`runs/`** — training checkpoints + logs (`theta_sourcecrop[_pretrained][_stride4]_seed{n}.pt`
-  / `.log`; older `theta_seed{n}.pt` predate online cropping, and legacy `2theta*_seed{n}.pt`
-  predate the angle-mode removal — see gotchas).
-- **`fingerprint_tracing_split.json`**, **`global_threshold.json`** — see Data /
-  gotchas below.
-- Repo is **not** a git repository.
+- **`runs/`** — training checkpoints + logs, named `{name}_seed{n}.pt` by the manifest
+  `configs/sweep.toml` (`base`, `abl_*`, `sweep_*`); `runs/eval_summary.json` is the
+  output of `scripts/eval_runs.py` that the report's tables come from. Checkpoints,
+  logs and the PolyU data dirs are git-ignored (licensed data; see `DATA.md`).
+- **`scripts/`** — evaluation (`eval_runs.py`), analysis behind each report table
+  (`error_by_degree.py`, `candidate_stats.py`, `training_summary.py`), and the
+  `smoke_test.py` (+ `make_synthetic_data.py`, used when the real data is absent).
+- **`report/`** — course report LaTeX source and `Nguyen_report.pdf`.
+- **`fingerprint_tracing_split.json`** — see Data below. Data paths resolve against
+  `PORE_DATA_ROOT` (env var, default `.`), see `helper.py`.
 
 ## Problem framing
 
@@ -143,12 +147,8 @@ the relative data paths above resolve.
     because `TransformerConv` message passing is itself directional. A third variant,
     `2theta_noflip` (axial angle *and* unflipped samples), scored with `2theta`, showing
     the axial encoding itself was the cost.
-  - ⚠️ **Legacy checkpoints** `runs/2theta_seed*.pt` and `runs/2theta_noflip_seed0.pt`
-    predate this removal; they were trained under the axial encoding and are **no longer
-    reproducible** by the current θ-only `load_graph_by_id`/`to_bidirectional`. They also
-    predate online cropping (old fixed-crop path). Kept only as historical sweep artifacts
-    — do not evaluate them against the current data path. `model_loader` no longer records
-    or applies `angle_mode`.
+  - The legacy `2theta*` checkpoints from that comparison have since been deleted;
+    `model_loader` no longer records or applies `angle_mode`.
 - **Training always crops online from the 640×480 sources** (`SourceCropPoreDataset`) —
   cuts a fresh 320×240 window on every `__getitem__`, tilted by a random angle, instead of
   reusing fixed grid crops. The old fixed-crop training path (a preprocessing script that
@@ -190,10 +190,10 @@ the relative data paths above resolve.
   - `--samples-per-source` (default 9) keeps the epoch at 24×9=216 with the same
     per-source balance as the old fixed grid, so epoch count and the LR schedule stay
     comparable. Index→source is deterministic; only the window is random.
-- **Checkpoints**: no single "current" checkpoint file — `runs/` holds one per
-  crop/stride/seed sweep (see filenames above), plus legacy `2theta*` artifacts. `global_threshold.json` holds a saved
-  operating threshold (best_thr 0.964, val_f1 0.9885) from an earlier sweep; re-derive
-  before trusting it against a new checkpoint.
+- **Checkpoints**: the headline model is `runs/base_seed{0,1}.pt`; every ablation/sweep
+  row is "base minus one override" per `configs/sweep.toml`. The operating threshold is
+  always re-derived on validation (`best_thr` in the checkpoint, or `eval_runs.py`); the
+  old `global_threshold.json` was stale and has been removed.
 
 ## Environment
 
