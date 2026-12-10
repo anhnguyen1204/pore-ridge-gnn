@@ -693,18 +693,18 @@ more seeds per ablation.
 
 {\small
 \setlength{\tabcolsep}{5pt}
-\noindent\begin{tabularx}{\linewidth}{@{}p{8.5cm}X@{}}
+\noindent\begin{tabularx}{\linewidth}{@{}p{5.2cm}p{5.6cm}X@{}}
 \toprule
-Component & Origin \\
+Component & Origin & What I changed \\
 \midrule
-Images, pore locations & PolyU-HRF~\cite{polyu-hrf}; pore annot.~\cite{db1-annotation, db2-annotation} \\
-Ridge-edge annotations & Research group \\
-ResNet-18 + ImageNet weights & torchvision 0.27 \\
-TransformerConv layer & PyTorch Geometric 2.7 \\
-Candidate graph, edge features, bidirectional encoding, edge update, loss, degree prior & Mine \\
-Online tilted cropping, pore augmentation & Mine \\
-Training, sweep runner, evaluation, analysis, smoke test & Mine \\
-MST baseline & \cite{mauricio-mst} \\
+Images, pore locations & PolyU-HRF~\cite{polyu-hrf}; pore annot.~\cite{db1-annotation, db2-annotation} & Unmodified; not redistributed \\
+Ridge-edge annotations & Research group & Unmodified \\
+ResNet-18 + ImageNet weights & torchvision 0.27 & Truncated after layer2, layer2 dilated (stride 4), 1-channel conv1 by RGB averaging, $1{\times}1$ projection \\
+TransformerConv layer & PyTorch Geometric 2.7 & Unmodified layer, inside my residual node update \\
+Candidate graph, edge features, bidirectional encoding, edge update, loss, degree prior & Mine & Written from scratch (\texttt{src/helper.py}, \texttt{architecture.py}, \texttt{losses.py}) \\
+Online tilted cropping, pore augmentation & Mine & Written from scratch (\texttt{src/helper.py}) \\
+Training, sweep runner, evaluation, analysis, smoke test & Mine & Written from scratch (\texttt{src/}, \texttt{scripts/}) \\
+MST baseline & \cite{mauricio-mst} & Published numbers quoted; not re-implemented \\
 \bottomrule
 \end{tabularx}
 }
