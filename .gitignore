@@ -1,5 +1,29 @@
+# environment / caches
 .venv/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
 .DS_Store
+.claude/settings.local.json
+
+# Licensed PolyU-HRF data and annotations -- not redistributed (see DATA.md)
+PoreGroundTruthSampleimage/
+PoreGroundTruthMarked/
+PoreGroundTruthEdge/
+fingerprint_tracing/
+
+# Checkpoints and training logs (runs/eval_summary.json IS committed)
+runs/*.pt
+runs/*.log
+
+# LaTeX build products (report/Nguyen_report.pdf IS committed)
+report/main.pdf
+report/*.aux
+report/*.bbl
+report/*.blg
+report/*.brf
+report/*.fdb_latexmk
+report/*.fls
+report/*.log
+report/*.out
+report/*.synctex.gz
